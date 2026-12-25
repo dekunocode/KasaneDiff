@@ -1,0 +1,126 @@
+# KasaneDiff
+
+[日本語](README.md) | English | [简体中文](README.zh-CN.md)
+
+A fast, completely offline visual diff viewer for Windows, built with **Rust + GPUI**.
+
+Designed as a single portable executable for instantly spotting revisions across mechanical drawings, schematics, PCB layouts, images, and multi-page PDFs (Rev A vs Rev B).
+
+![KasaneDiff Dark Theme — Red/Blue Overlay & Diff Boxes](docs/images/kasanediff-overlay-dark.png)
+
+<details>
+<summary>Screenshot of Light Theme & Swipe comparison mode</summary>
+
+![KasaneDiff Light Theme — Swipe Comparison](docs/images/kasanediff-split-light.png)
+
+</details>
+
+---
+
+## Key Features
+
+### 1. 5 Visual Comparison Modes (Synchronized Zoom & Pan)
+Every mode shares synchronized wheel zoom, drag pan, Fit (`F` / `Ctrl+0`), and 100% (`Ctrl+1`) controls:
+- **Red/Blue Overlay (`1`)**: Renders matching areas in neutral gray, A-only pixels in cyan, and B-only pixels in red—making drawing and PCB revisions stand out immediately.
+- **Swipe (`2`)**: Drag an interactive vertical split divider to compare A and B smoothly.
+- **Side-by-Side (`3`)**: Displays A and B side by side with synchronized zoom, pan, and crosshair cursor guide.
+- **Blink (`4`)**: Automatically alternates between A and B every 0.5s, or toggle instantaneously with `Space`.
+- **Heatmap (`5`)**: Visualizes pixel difference intensity as a thermal map with live diff percentage (`Δ %`) and adjustable sensitivity threshold (1–100).
+
+### 2. Images + Synchronized Multi-Page PDF Comparison (Embedded PDFium)
+- **Supported formats**: PNG, JPEG, WebP, BMP, TIFF, and PDF (embedded PDFium runtime with selectable 150 / 200 / 300 DPI rendering).
+- **Effortless loading**: Drag and drop 2 files at once to auto-assign A & B, pick via native file dialogs, pass paths via CLI arguments, or swap A & B in one click (`S`).
+- **Synchronized PDF paging**: Step both documents together with `PageUp` / `PageDown`, while supporting independent A/B page offset adjustments.
+
+### 3. 1px Precision Alignment & Automatic Diff Region Jump
+- **1px B-offset nudge**: Shift image B in real time with Arrow keys (1px) or `Shift + Arrow` (10px), and press `0` to reset to `(0, 0)`—ideal for scanned drawings or shifted margins.
+- **Auto diff bounding boxes & jump**: Connected-component clustering automatically detects changed regions, displays the diff count badge, toggles highlight boxes (`B`), and jumps/zooms directly to the next or previous diff region (`N` / `P`).
+
+### 4. Export to PNG & Copy to Clipboard (`CF_DIB`)
+- Save the current diff view (including Red/Blue overlay, heatmap, and highlight boxes) as a PNG with **`Ctrl+S`**, or copy it directly to the Windows clipboard (`CF_DIB`) with **`Ctrl+C`** for instant pasting into chat apps or reports.
+
+### 5. Bilingual UI, Dark / Light Themes & SHA-256 Verified Self-Updater
+- Switch between **Japanese / English UI** and **Dark / Light themes** directly from the toolbar (preferences and window bounds are persisted in `%APPDATA%\KasaneDiff\settings.json`).
+- Check GitHub Releases via the toolbar update button (`↻`) or startup check, with **SHA-256 verified in-app self-update** and automatic `.old` cleanup on next launch.
+
+---
+
+## Requirements
+
+- **OS**: Windows 10 / 11 (x64)
+- **External runtime**: None required (single executable with embedded PDFium runtime)
+- **Build environment**: Rust toolchain (Edition 2024, MSVC target `x86_64-pc-windows-msvc`) and Windows SDK (resource compiler `rc.exe`)
+
+---
+
+## Download (Windows x64)
+
+Download `kasanediff.exe` from [Releases](https://github.com/dekunocode/KasaneDiff/releases) and run it directly (a single portable executable with no installer required). Each release also includes `SHA256SUMS.txt` for verification.
+
+---
+
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` / `4` / `5` | Switch comparison mode (Red/Blue / Swipe / Side-by-Side / Blink / Heatmap) |
+| Arrow keys / `Shift + Arrow` | Nudge B image alignment offset (1px / 10px) |
+| `0` | Reset alignment offset to `(0, 0)` |
+| `B` | Toggle diff highlight bounding boxes |
+| `N` / `P` | Jump & zoom to next / previous diff region |
+| `Space` | Manual blink toggle (instant A / B switch) |
+| `PageUp` / `PageDown` | Synchronized PDF previous / next page |
+| `F` / `Ctrl+0` | Fit to view |
+| `Ctrl+1` | Zoom to 100% |
+| `+` / `-` | Zoom in / zoom out |
+| `S` | Swap A and B |
+| `Ctrl+S` | Save current diff view as PNG |
+| `Ctrl+C` | Copy current diff view to clipboard (`CF_DIB`) |
+| `Esc` | Close modal |
+
+---
+
+## Build, Test & Run
+
+```powershell
+# Run unit tests
+cargo test
+
+# Static analysis (fail on warnings)
+cargo clippy --all-targets -- -D warnings
+
+# Release build (with embedded icon, version info, and PDFium runtime)
+cargo build --release
+
+# Run (optionally pass base A and revised B files via CLI)
+.\target\release\kasanediff.exe [file_a] [file_b]
+```
+
+---
+
+## Project Structure
+
+```text
+├── .github/workflows/    # Automated Windows x64 release build workflow
+├── docs/images/          # Screenshots for README (Overlay Dark / Swipe Light)
+├── native/               # Embedded PDFium runtime (pdfium.dll)
+├── resources/            # Win32 application icon & version info (.rc / .ico / .png)
+└── src/
+    ├── main.rs           # App startup, CLI args & window bounds persistence
+    ├── settings.rs       # JSON settings persistence, sanitization & monitor validation
+    ├── i18n.rs           # Japanese / English localization strings
+    ├── loader.rs         # Unified image & PDF document loader
+    ├── pdf_runtime.rs    # Embedded PDFium extraction, high-DPI rasterization & page sync
+    ├── diff_engine.rs    # Red/Blue overlay, heatmap, diff ratio & connected-component clustering
+    ├── updater.rs        # WinHTTP / BCrypt SHA-256 verified in-app self-updater
+    ├── win32.rs          # Win32 window icon & CF_DIB clipboard export
+    └── ui/               # GPUI toolbar, comparison canvas, themes & update modal
+```
+
+---
+
+## License
+
+This project is licensed under the **MIT License** (Copyright (c) 2026 deku) — see [LICENSE](LICENSE) for details.
+
+Note: The embedded PDFium binary used for PDF rasterization is provided by the Chromium / PDFium project under the BSD-3-Clause / Apache-2.0 license.
