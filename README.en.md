@@ -6,7 +6,7 @@ A fast, completely offline visual diff viewer for Windows, built with **Rust + G
 
 Designed as a single portable executable for instantly spotting revisions across mechanical drawings, schematics, PCB layouts, images, and multi-page PDFs (Rev A vs Rev B).
 
-![KasaneDiff Dark Theme — Red/Blue Overlay & Diff Boxes](docs/images/kasanediff-overlay-dark.png)
+![KasaneDiff Dark Theme — Red/Blue Overlay, Checklist & Minimap](docs/images/kasanediff-overlay-dark.png)
 
 <details>
 <summary>Screenshot of Light Theme & Swipe comparison mode</summary>
@@ -32,14 +32,28 @@ Every mode shares synchronized wheel zoom, drag pan, Fit (`F` / `Ctrl+0`), and 1
 - **Effortless loading**: Drag and drop 2 files at once to auto-assign A & B, pick via native file dialogs, pass paths via CLI arguments, or swap A & B in one click (`S`).
 - **Synchronized PDF paging**: Step both documents together with `PageUp` / `PageDown`, while supporting independent A/B page offset adjustments.
 
-### 3. 1px Precision Alignment & Automatic Diff Region Jump
-- **1px B-offset nudge**: Shift image B in real time with Arrow keys (1px) or `Shift + Arrow` (10px), and press `0` to reset to `(0, 0)`—ideal for scanned drawings or shifted margins.
-- **Auto diff bounding boxes & jump**: Connected-component clustering automatically detects changed regions, displays the diff count badge, toggles highlight boxes (`B`), and jumps/zooms directly to the next or previous diff region (`N` / `P`).
+### 3. Auto-Align & 1px Precision Alignment
+- **One-click Auto-Align (`A`)**: Automatically detects `(dx, dy)` drift between A and B using coarse-to-fine pyramid search (±120px range) and applies the offset directly to image B with a summary toast.
+- **1px B-offset nudge**: Fine-tune manually with Arrow keys (1px) or `Shift + Arrow` (10px), and press `0` to reset to `(0, 0)`—ideal for scanned drawings or shifted margins.
 
-### 4. Export to PNG & Copy to Clipboard (`CF_DIB`)
-- Save the current diff view (including Red/Blue overlay, heatmap, and highlight boxes) as a PNG with **`Ctrl+S`**, or copy it directly to the Windows clipboard (`CF_DIB`) with **`Ctrl+C`** for instant pasting into chat apps or reports.
+### 4. Diff Checklist, Minimap & Automatic Jump
+- **Diff Checklist (`D`)**: Collapsible right-side panel listing every detected diff region (`#1–#N`) with cropped thumbnails, pixel sizes, review checkboxes (`✓`), and `checked / total` progress—click any item to jump & zoom right to it.
+- **Overview Minimap (`M`)**: Floating bottom-right minimap showing the full overlay, diff markers, and current viewport rectangle; click or drag to pan instantly.
+- **Diff bounding boxes & jump**: Connected-component clustering displays the diff count badge, toggles highlight boxes (`B`), and steps through regions with `N` / `P`.
 
-### 5. Bilingual UI, Dark / Light Themes & SHA-256 Verified Self-Updater
+### 5. 3.5x Cursor Diff Loupe (Magnifier)
+- Press **`L`** (or toggle the toolbar button / hold right-click drag) to show a **3.5x magnifying loupe** around the cursor.
+- Press **`Shift+L`** to cycle the loupe content between **Overlay / B / A**, letting you inspect fine details while keeping the full drawing fitted in view.
+
+### 6. Match Fade Slider & 3 Color Palettes (Colorblind-Friendly)
+- **Match Fade (0%–100%)**: Real-time slider controlling the opacity of matching pixels in Overlay mode—set to 0% to isolate changed lines completely.
+- **3 Overlay Palettes**: Switch between **`Red / Cyan`**, **`Magenta / Cyan`**, and **`Orange / Blue` (colorblind-friendly)** right from the toolbar, persisted automatically in settings.
+
+### 7. `Ctrl+V` Quick Clipboard Compare & PNG / `CF_DIB` Export
+- **`Ctrl+V` two-tap paste (`CF_DIB` / `CF_HDROP`)**: If A is empty it fills A; if A is loaded and B is empty it fills B; if both are filled it **shifts A←old B and B←new** for instant back-to-back comparison (also supports `Ctrl+Shift+A` / `Ctrl+Shift+B` and per-slot Paste buttons).
+- **Export**: Save the current diff view as a PNG with **`Ctrl+S`**, or copy it directly to the Windows clipboard (`CF_DIB`) with **`Ctrl+C`** for instant pasting into chat apps or reports.
+
+### 8. Bilingual UI, Dark / Light Themes & SHA-256 Verified Self-Updater
 - Switch between **Japanese / English UI** and **Dark / Light themes** directly from the toolbar (preferences and window bounds are persisted in `%APPDATA%\KasaneDiff\settings.json`).
 - Check GitHub Releases via the toolbar update button (`↻`) or startup check, with **SHA-256 verified in-app self-update** and automatic `.old` cleanup on next launch.
 
@@ -64,8 +78,12 @@ Download `kasanediff.exe` from [Releases](https://github.com/dekunocode/KasaneDi
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` / `5` | Switch comparison mode (Red/Blue / Swipe / Side-by-Side / Blink / Heatmap) |
+| `A` | Auto-Align (coarse-to-fine pyramid search, ±120px range) |
 | Arrow keys / `Shift + Arrow` | Nudge B image alignment offset (1px / 10px) |
 | `0` | Reset alignment offset to `(0, 0)` |
+| `L` / `Shift+L` | Toggle 3.5x Diff Loupe (or hold right-drag) / cycle loupe mode (Overlay / B / A) |
+| `D` | Toggle Diff Checklist side panel |
+| `M` | Toggle overview Minimap |
 | `B` | Toggle diff highlight bounding boxes |
 | `N` / `P` | Jump & zoom to next / previous diff region |
 | `Space` | Manual blink toggle (instant A / B switch) |
@@ -74,6 +92,8 @@ Download `kasanediff.exe` from [Releases](https://github.com/dekunocode/KasaneDi
 | `Ctrl+1` | Zoom to 100% |
 | `+` / `-` | Zoom in / zoom out |
 | `S` | Swap A and B |
+| `Ctrl+V` | Paste clipboard image/file to compare (A → B → auto-shift) |
+| `Ctrl+Shift+A` / `Ctrl+Shift+B` | Paste clipboard directly into slot A / B |
 | `Ctrl+S` | Save current diff view as PNG |
 | `Ctrl+C` | Copy current diff view to clipboard (`CF_DIB`) |
 | `Esc` | Close modal |
