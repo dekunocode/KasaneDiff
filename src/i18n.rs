@@ -196,8 +196,8 @@ impl Texts {
 
     pub fn status_shortcuts(self) -> &'static str {
         self.pick(
-            "1-5:モード  矢印:1px補正(Shift:10px)  0:リセット  N/P:差分ジャンプ  B:枠  Space:ブリンク  F:全体  S:入替",
-            "1-5:Mode  Arrows:1px(Shift:10px)  0:Reset  N/P:Jump Diff  B:Boxes  Space:Blink  F:Fit  S:Swap",
+            "1-5:モード  A:自動整列  L:ルーペ(右ドラッグ可)  Ctrl+V:貼付比較  矢印:1px補正  N/P:差分ジャンプ  D:リスト  M:マップ",
+            "1-5:Mode  A:Auto-Align  L:Loupe(R-Drag)  Ctrl+V:Paste  Arrows:1px  N/P:Diff Jump  D:List  M:Map",
         )
     }
 
@@ -283,5 +283,190 @@ impl Texts {
 
     pub fn waiting_other_slot(self) -> &'static str {
         self.pick("もう一方のファイル（A または B）を追加すると差分が表示されます", "Load the other file (A or B) to compute visual diff")
+    }
+
+    // --- v0.2.0 UX Overhaul strings ---
+
+    pub fn auto_align_label(self) -> &'static str {
+        self.pick("自動整列", "Auto")
+    }
+
+    pub fn auto_align_busy(self) -> &'static str {
+        self.pick("整列中...", "Aligning...")
+    }
+
+    pub fn auto_align_tip(self) -> &'static str {
+        self.pick("A/B の位置ズレを自動検出して補正 (A)", "Auto-detect & align A/B offset (A)")
+    }
+
+    pub fn toast_auto_aligned(self, dx: i32, dy: i32, ms: u128) -> String {
+        if self.lang.is_ja() {
+            if dx == 0 && dy == 0 {
+                format!("自動位置合わせ: ズレなし (0, 0) [{ms}ms]")
+            } else {
+                format!("自動位置合わせ完了: B ({dx:+}, {dy:+}) [{ms}ms]")
+            }
+        } else if dx == 0 && dy == 0 {
+            format!("Auto-align: already aligned (0, 0) [{ms}ms]")
+        } else {
+            format!("Auto-aligned: B ({dx:+}, {dy:+}) [{ms}ms]")
+        }
+    }
+
+    pub fn checklist_title(self) -> &'static str {
+        self.pick("差分チェック", "Diff Checklist")
+    }
+
+    pub fn checklist_btn(self) -> &'static str {
+        self.pick("リスト", "List")
+    }
+
+    pub fn checklist_tip(self) -> &'static str {
+        self.pick("差分チェックリストを開閉 (D)", "Toggle diff checklist panel (D)")
+    }
+
+    pub fn checklist_empty(self) -> &'static str {
+        self.pick("差分は検出されませんでした", "No differences detected")
+    }
+
+    pub fn checklist_checked_tip(self) -> &'static str {
+        self.pick("確認済みを切替", "Toggle reviewed checkmark")
+    }
+
+    pub fn minimap_title(self) -> &'static str {
+        self.pick("ミニマップ", "Minimap")
+    }
+
+    pub fn minimap_btn(self) -> &'static str {
+        self.pick("マップ", "Map")
+    }
+
+    pub fn minimap_tip(self) -> &'static str {
+        self.pick("全体ミニマップの表示切替 (M)", "Toggle overview minimap (M)")
+    }
+
+    pub fn loupe_label(self) -> &'static str {
+        self.pick("ルーペ", "Loupe")
+    }
+
+    pub fn loupe_tip(self) -> &'static str {
+        self.pick(
+            "3.5x 拡大ルーペ切替 (L / 右ドラッグ長押し / Shift+L で内容切替)",
+            "Toggle 3.5x Loupe (L / Right-drag hold / Shift+L to switch source)",
+        )
+    }
+
+    pub fn loupe_mode_overlay(self) -> &'static str {
+        self.pick("赤青", "Overlay")
+    }
+
+    pub fn loupe_mode_b(self) -> &'static str {
+        self.pick("B透視", "Peek B")
+    }
+
+    pub fn loupe_mode_a(self) -> &'static str {
+        self.pick("A版", "Peek A")
+    }
+
+    pub fn fade_label(self) -> &'static str {
+        self.pick("一致", "Fade")
+    }
+
+    pub fn fade_tip(self) -> &'static str {
+        self.pick(
+            "一致箇所の濃さを 0%（変更線のみ）〜100% で調整",
+            "Adjust matched pixel opacity from 0% (changes only) to 100%",
+        )
+    }
+
+    pub fn palette_label(self) -> &'static str {
+        self.pick("配色", "Palette")
+    }
+
+    pub fn palette_name(self, p: crate::settings::OverlayPalette) -> &'static str {
+        use crate::settings::OverlayPalette;
+        match p {
+            OverlayPalette::RedCyan => "Red/Cyan",
+            OverlayPalette::MagentaCyan => "Mag/Cyan",
+            OverlayPalette::OrangeBlue => self.pick("Org/Blue(色覚)", "Org/Blue(CUD)"),
+        }
+    }
+
+    pub fn overlay_mode_badge(self, p: crate::settings::OverlayPalette, fade: u8) -> String {
+        use crate::settings::OverlayPalette;
+        let desc = match p {
+            OverlayPalette::RedCyan => self.pick(
+                "Red/Cyan（シアン＝Aのみ / レッド＝Bのみ）",
+                "Red/Cyan (Cyan = A only / Red = B only)",
+            ),
+            OverlayPalette::MagentaCyan => self.pick(
+                "Magenta/Cyan（シアン＝Aのみ / マゼンタ＝Bのみ）",
+                "Magenta/Cyan (Cyan = A only / Magenta = B only)",
+            ),
+            OverlayPalette::OrangeBlue => self.pick(
+                "Orange/Blue（ブルー＝Aのみ / オレンジ＝Bのみ・色覚配慮）",
+                "Orange/Blue (Blue = A only / Orange = B only · CUD)",
+            ),
+        };
+        if self.lang.is_ja() {
+            format!("{desc}  一致 {fade}%")
+        } else {
+            format!("{desc}  Fade {fade}%")
+        }
+    }
+
+    pub fn paste_a_tip(self) -> &'static str {
+        self.pick("クリップボードから A に貼り付け (Ctrl+Shift+A)", "Paste clipboard into A (Ctrl+Shift+A)")
+    }
+
+    pub fn paste_b_tip(self) -> &'static str {
+        self.pick("クリップボードから B に貼り付け (Ctrl+Shift+B)", "Paste clipboard into B (Ctrl+Shift+B)")
+    }
+
+    pub fn paste_btn(self) -> &'static str {
+        self.pick("貼付", "Paste")
+    }
+
+    pub fn drop_paste_hint(self) -> &'static str {
+        self.pick(
+            "Ctrl+V でクリップボード画像を即比較（2 連打で A → B 自動割当）",
+            "Press Ctrl+V to compare clipboard screenshots (2× Ctrl+V auto-fills A → B)",
+        )
+    }
+
+    pub fn clipboard_doc_name(self, seq: u64) -> String {
+        if self.lang.is_ja() {
+            format!("クリップボード #{seq}")
+        } else {
+            format!("Clipboard #{seq}")
+        }
+    }
+
+    pub fn toast_pasted_a(self) -> &'static str {
+        self.pick(
+            "クリップボードを A に貼り付けました（もう一度 Ctrl+V で B と比較）",
+            "Pasted clipboard into A (press Ctrl+V again to compare with B)",
+        )
+    }
+
+    pub fn toast_pasted_b(self) -> &'static str {
+        self.pick(
+            "クリップボードを B に貼り付けました",
+            "Pasted clipboard into B",
+        )
+    }
+
+    pub fn toast_pasted_shift(self) -> &'static str {
+        self.pick(
+            "旧 B を A へ移動し、新規クリップボードを B に貼り付けました",
+            "Shifted B → A and pasted new clipboard into B",
+        )
+    }
+
+    pub fn toast_clipboard_empty(self) -> &'static str {
+        self.pick(
+            "クリップボードに画像または対応ファイルがありません",
+            "No image or supported file found in clipboard",
+        )
     }
 }

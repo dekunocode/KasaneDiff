@@ -25,6 +25,56 @@ pub enum ThemeMode {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPalette {
+    #[default]
+    RedCyan,
+    MagentaCyan,
+    OrangeBlue,
+}
+
+impl OverlayPalette {
+    pub const ALL: [Self; 3] = [Self::RedCyan, Self::MagentaCyan, Self::OrangeBlue];
+
+    /// Returns `(a_only_rgb, b_only_rgb)` as RGB byte triples.
+    pub fn diff_rgb(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::RedCyan => ([0, 198, 232], [238, 46, 64]),
+            Self::MagentaCyan => ([0, 200, 235], [224, 36, 176]),
+            Self::OrangeBlue => ([0, 114, 230], [235, 110, 0]),
+        }
+    }
+
+    /// Returns `(a_swatch_hex, b_swatch_hex)` for compact UI color chips.
+    pub fn swatch_hex(self) -> (u32, u32) {
+        match self {
+            Self::RedCyan => (0x00c6e8, 0xee2e40),
+            Self::MagentaCyan => (0x00c8eb, 0xe024b0),
+            Self::OrangeBlue => (0x0072e6, 0xeb6e00),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoupeMode {
+    #[default]
+    Overlay,
+    ImageB,
+    ImageA,
+}
+
+impl LoupeMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Overlay => Self::ImageB,
+            Self::ImageB => Self::ImageA,
+            Self::ImageA => Self::Overlay,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredWindowBounds {
     pub x: i32,
@@ -42,6 +92,11 @@ pub struct AppSettings {
     pub pdf_dpi: u32,
     pub diff_threshold: u8,
     pub show_boxes: bool,
+    pub match_fade: u8,
+    pub overlay_palette: OverlayPalette,
+    pub show_checklist: bool,
+    pub show_minimap: bool,
+    pub loupe_mode: LoupeMode,
     pub auto_check_updates: bool,
     pub last_update_check_epoch: u64,
     pub window_bounds: Option<StoredWindowBounds>,
@@ -55,6 +110,11 @@ impl Default for AppSettings {
             pdf_dpi: 200,
             diff_threshold: 16,
             show_boxes: true,
+            match_fade: 65,
+            overlay_palette: OverlayPalette::RedCyan,
+            show_checklist: true,
+            show_minimap: true,
+            loupe_mode: LoupeMode::Overlay,
             auto_check_updates: true,
             last_update_check_epoch: 0,
             window_bounds: None,
@@ -71,6 +131,7 @@ impl AppSettings {
             _ => 300,
         };
         self.diff_threshold = self.diff_threshold.clamp(1, 100);
+        self.match_fade = self.match_fade.min(100);
         self
     }
 }
@@ -173,6 +234,11 @@ mod tests {
             pdf_dpi: 280,
             diff_threshold: 250,
             show_boxes: false,
+            match_fade: 140,
+            overlay_palette: OverlayPalette::OrangeBlue,
+            show_checklist: false,
+            show_minimap: false,
+            loupe_mode: LoupeMode::ImageB,
             auto_check_updates: false,
             last_update_check_epoch: 1_700_000_123,
             window_bounds: Some(StoredWindowBounds {
@@ -190,6 +256,11 @@ mod tests {
         assert_eq!(loaded.pdf_dpi, 300);
         assert_eq!(loaded.diff_threshold, 100);
         assert!(!loaded.show_boxes);
+        assert_eq!(loaded.match_fade, 100);
+        assert_eq!(loaded.overlay_palette, OverlayPalette::OrangeBlue);
+        assert!(!loaded.show_checklist);
+        assert!(!loaded.show_minimap);
+        assert_eq!(loaded.loupe_mode, LoupeMode::ImageB);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.last_update_check_epoch, 1_700_000_123);
         assert_eq!(loaded.window_bounds.unwrap().width, 1300);

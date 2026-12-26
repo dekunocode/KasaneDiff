@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use crate::diff_engine::{DiffMode, DiffRect};
+use crate::settings::LoupeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareDragKind {
@@ -26,6 +27,7 @@ pub struct CompareCanvasState {
     pub drag_kind: CompareDragKind,
     pub last_mouse: Option<Point<Pixels>>,
     pub hover_img_pos: Option<(f32, f32)>,
+    pub hover_screen_pos: Option<Point<Pixels>>,
     pub last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
@@ -40,6 +42,7 @@ impl Default for CompareCanvasState {
             drag_kind: CompareDragKind::None,
             last_mouse: None,
             hover_img_pos: None,
+            hover_screen_pos: None,
             last_bounds: Rc::new(Cell::new(None)),
         }
     }
@@ -103,7 +106,8 @@ impl CompareCanvasState {
         }
     }
 
-    /// Updates the cursor's image-space coordinate for Side-by-Side synchronized guide rendering.
+    /// Updates the cursor's image-space and screen-space coordinates for Side-by-Side
+    /// synchronized guide rendering and the 3.5x Loupe magnifier.
     pub fn update_hover_pos(
         &mut self,
         mouse_pos: Point<Pixels>,
@@ -112,6 +116,7 @@ impl CompareCanvasState {
     ) {
         let Some(bounds) = self.last_bounds.get() else {
             self.hover_img_pos = None;
+            self.hover_screen_pos = None;
             return;
         };
         let mx = f32::from(mouse_pos.x);
@@ -123,6 +128,7 @@ impl CompareCanvasState {
 
         if mx < bx || mx > bx + bw || my < by || my > by + bh {
             self.hover_img_pos = None;
+            self.hover_screen_pos = None;
             return;
         }
 
@@ -159,9 +165,74 @@ impl CompareCanvasState {
         let iy = (my - f32::from(dest.origin.y)) / scale.max(1e-5);
         if ix >= 0.0 && iy >= 0.0 && ix <= canvas_size.0 as f32 && iy <= canvas_size.1 as f32 {
             self.hover_img_pos = Some((ix, iy));
+            self.hover_screen_pos = Some(mouse_pos);
         } else {
             self.hover_img_pos = None;
+            self.hover_screen_pos = None;
         }
+    }
+
+    /// Returns the currently visible image-space rectangle `(x0, y0, x1, y1)` clamped to
+    /// `[0..canvas_w, 0..canvas_h]`, used to render the viewport frame on the minimap.
+    pub fn visible_image_rect(
+        &self,
+        canvas_size: (u32, u32),
+        mode: DiffMode,
+    ) -> (f32, f32, f32, f32) {
+        let cw = canvas_size.0.max(1) as f32;
+        let ch = canvas_size.1.max(1) as f32;
+        let Some(bounds) = self.last_bounds.get() else {
+            return (0.0, 0.0, cw, ch);
+        };
+        let vp_w = if mode == DiffMode::SideBySide {
+            (f32::from(bounds.size.width) * 0.5).max(1.0)
+        } else {
+            f32::from(bounds.size.width).max(1.0)
+        };
+        let vp_h = f32::from(bounds.size.height).max(1.0);
+        let pane = Bounds::new(point(px(0.0), px(0.0)), size(px(vp_w), px(vp_h)));
+        let scale = self.effective_scale(canvas_size.0, canvas_size.1, vp_w, vp_h);
+        let dest = compute_dest_bounds(
+            pane,
+            canvas_size.0,
+            canvas_size.1,
+            scale,
+            self.pan_x,
+            self.pan_y,
+            self.is_fit,
+        );
+        let ox = f32::from(dest.origin.x);
+        let oy = f32::from(dest.origin.y);
+        let x0 = ((0.0 - ox) / scale.max(1e-5)).clamp(0.0, cw);
+        let y0 = ((0.0 - oy) / scale.max(1e-5)).clamp(0.0, ch);
+        let x1 = ((vp_w - ox) / scale.max(1e-5)).clamp(0.0, cw);
+        let y1 = ((vp_h - oy) / scale.max(1e-5)).clamp(0.0, ch);
+        (x0, y0, x1.max(x0), y1.max(y0))
+    }
+
+    /// Pans (and optionally zooms in if currently in Fit view) to center image point `(ix, iy)`.
+    pub fn center_on_image_point(
+        &mut self,
+        ix: f32,
+        iy: f32,
+        canvas_size: (u32, u32),
+        mode: DiffMode,
+        zoom_in_if_fit: bool,
+    ) {
+        if self.is_fit {
+            let fit_scale = self.current_effective_scale(canvas_size, mode);
+            self.is_fit = false;
+            self.zoom_factor = if zoom_in_if_fit {
+                (fit_scale * 2.0).clamp(0.5, 4.0)
+            } else {
+                fit_scale
+            };
+        }
+        let scale = self.zoom_factor;
+        let img_cx = canvas_size.0 as f32 * 0.5;
+        let img_cy = canvas_size.1 as f32 * 0.5;
+        self.pan_x = (img_cx - ix) * scale;
+        self.pan_y = (img_cy - iy) * scale;
     }
 
     pub fn handle_wheel(
@@ -276,6 +347,10 @@ pub struct ComparePaintInput {
     pub show_boxes: bool,
     pub active_region: Option<usize>,
     pub hover_img_pos: Option<(f32, f32)>,
+    pub hover_screen_pos: Option<Point<Pixels>>,
+    pub loupe_active: bool,
+    pub loupe_mode: LoupeMode,
+    pub loupe_badge: SharedString,
     pub is_dragging_divider: bool,
     pub canvas_bg: Hsla,
     pub accent: Hsla,
@@ -284,6 +359,140 @@ pub struct ComparePaintInput {
     pub mode_badge: SharedString,
     pub single_slot_hint: Option<SharedString>,
     pub computing_text: Option<SharedString>,
+}
+
+const LOUPE_SIZE: f32 = 196.0;
+const LOUPE_MAGNIFICATION: f32 = 3.5;
+
+fn compute_loupe_rect(bounds: Bounds<Pixels>, cursor: Point<Pixels>) -> Bounds<Pixels> {
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let sx = f32::from(cursor.x);
+    let sy = f32::from(cursor.y);
+
+    let mut lx = sx + 22.0;
+    let mut ly = sy - LOUPE_SIZE - 18.0;
+    if lx + LOUPE_SIZE > bx + bw - 8.0 {
+        lx = sx - LOUPE_SIZE - 22.0;
+    }
+    if ly < by + 8.0 {
+        ly = sy + 22.0;
+    }
+    let max_lx = (bx + bw - LOUPE_SIZE - 8.0).max(bx + 8.0);
+    let max_ly = (by + bh - LOUPE_SIZE - 8.0).max(by + 8.0);
+    lx = lx.clamp(bx + 8.0, max_lx);
+    ly = ly.clamp(by + 8.0, max_ly);
+
+    Bounds::new(point(px(lx), px(ly)), size(px(LOUPE_SIZE), px(LOUPE_SIZE)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_loupe(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    input: &ComparePaintInput,
+    base_scale: f32,
+    hover_img: (f32, f32),
+    cursor_screen: Point<Pixels>,
+) {
+    let lens = compute_loupe_rect(bounds, cursor_screen);
+    let sx = f32::from(cursor_screen.x);
+    let sy = f32::from(cursor_screen.y);
+
+    // Small target ring around exact cursor point
+    window.paint_quad(quad(
+        Bounds::new(point(px(sx - 6.0), px(sy - 6.0)), size(px(12.0), px(12.0))),
+        px(6.0),
+        rgba(0x00000000),
+        px(1.5),
+        input.accent,
+        BorderStyle::Solid,
+    ));
+
+    // Soft shadow behind lens
+    let shadow = Bounds::new(
+        point(
+            px(f32::from(lens.origin.x) - 3.0),
+            px(f32::from(lens.origin.y) - 2.0),
+        ),
+        size(px(LOUPE_SIZE + 6.0), px(LOUPE_SIZE + 6.0)),
+    );
+    window.paint_quad(quad(
+        shadow,
+        px(11.0),
+        rgba(0x02061799),
+        px(0.0),
+        rgba(0x00000000),
+        BorderStyle::Solid,
+    ));
+
+    let loupe_scale = (base_scale * LOUPE_MAGNIFICATION).clamp(1.25, 24.0);
+    let (tex_opt, img_size, img_off) = match input.loupe_mode {
+        LoupeMode::Overlay => {
+            let tex = if input.mode == DiffMode::Heatmap {
+                input.heatmap.as_ref().or(input.red_blue.as_ref())
+            } else {
+                input.red_blue.as_ref().or(input.img_a.as_ref())
+            };
+            (tex, input.canvas_size, (0, 0))
+        }
+        LoupeMode::ImageB => (input.img_b.as_ref(), input.size_b, input.offset_b),
+        LoupeMode::ImageA => (input.img_a.as_ref(), input.size_a, (0, 0)),
+    };
+
+    window.with_content_mask(Some(ContentMask { bounds: lens }), |window| {
+        window.paint_quad(fill(lens, input.canvas_bg));
+
+        if let Some(tex) = tex_opt {
+            let lens_cx = f32::from(lens.origin.x) + LOUPE_SIZE * 0.5;
+            let lens_cy = f32::from(lens.origin.y) + LOUPE_SIZE * 0.5;
+            let dest_x = lens_cx - (hover_img.0 - img_off.0 as f32) * loupe_scale;
+            let dest_y = lens_cy - (hover_img.1 - img_off.1 as f32) * loupe_scale;
+            let dest = Bounds::new(
+                point(px(dest_x), px(dest_y)),
+                size(
+                    px(img_size.0 as f32 * loupe_scale),
+                    px(img_size.1 as f32 * loupe_scale),
+                ),
+            );
+            let _ = window.paint_image(lens, dest, Corners::default(), Arc::clone(tex), 0, false);
+        }
+
+        // Precision center reticle (open center so target pixel is unobscured)
+        let cx = f32::from(lens.origin.x) + LOUPE_SIZE * 0.5;
+        let cy = f32::from(lens.origin.y) + LOUPE_SIZE * 0.5;
+        let tick_col = rgba(0xfacc15cc);
+        // Horizontal ticks
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx - 18.0), px(cy - 0.5)), size(px(12.0), px(1.0))),
+            tick_col,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx + 6.0), px(cy - 0.5)), size(px(12.0), px(1.0))),
+            tick_col,
+        ));
+        // Vertical ticks
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx - 0.5), px(cy - 18.0)), size(px(1.0), px(12.0))),
+            tick_col,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx - 0.5), px(cy + 6.0)), size(px(1.0), px(12.0))),
+            tick_col,
+        ));
+    });
+
+    // Crisp lens frame border
+    window.paint_quad(quad(
+        lens,
+        px(8.0),
+        rgba(0x00000000),
+        px(2.0),
+        input.accent,
+        BorderStyle::Solid,
+    ));
 }
 
 fn compute_dest_bounds(
@@ -417,6 +626,8 @@ pub fn render_compare_canvas<V: 'static>(
     input: ComparePaintInput,
     bounds_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
     on_down: impl Fn(&mut V, &gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
+    on_right_down: impl Fn(&mut V, &gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::Context<V>)
+        + 'static,
     on_wheel: impl Fn(&mut V, &gpui::ScrollEvent, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
     cx: &mut gpui::Context<V>,
 ) -> impl IntoElement {
@@ -430,6 +641,25 @@ pub fn render_compare_canvas<V: 'static>(
     let is_dragging_divider = input.is_dragging_divider;
     let accent = input.accent;
     let has_both = input.img_a.is_some() && input.img_b.is_some();
+    let loupe_pill: Option<(f32, f32, SharedString)> = if input.loupe_active && has_both {
+        match (bounds_slot.get(), input.hover_screen_pos, input.hover_img_pos) {
+            (Some(b), Some(cursor), Some((ix, iy))) => {
+                let lens = compute_loupe_rect(b, cursor);
+                let rel_x = f32::from(lens.origin.x) - f32::from(b.origin.x);
+                let rel_y = f32::from(lens.origin.y) - f32::from(b.origin.y);
+                let text = format!(
+                    "3.5× {} ({:.0}, {:.0})",
+                    input.loupe_badge,
+                    ix.round(),
+                    iy.round()
+                );
+                Some((rel_x + 4.0, rel_y + LOUPE_SIZE - 22.0, text.into()))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let bounds_prepaint = Rc::clone(&bounds_slot);
 
@@ -442,10 +672,13 @@ pub fn render_compare_canvas<V: 'static>(
         .overflow_hidden()
         .cursor(if is_dragging_divider {
             CursorStyle::ResizeLeftRight
+        } else if input.loupe_active {
+            CursorStyle::Crosshair
         } else {
             CursorStyle::OpenHand
         })
         .on_mouse_down(MouseButton::Left, cx.listener(on_down))
+        .on_mouse_down(MouseButton::Right, cx.listener(on_right_down))
         .on_scroll(cx.listener(on_wheel))
         .child(
             canvas(
@@ -780,12 +1013,49 @@ pub fn render_compare_canvas<V: 'static>(
                                 }
                             }
                         }
+
+                        // Cursor-tracking 3.5x Loupe magnifier overlay
+                        if input.loupe_active
+                            && let (Some(hover_img), Some(cursor_screen)) =
+                                (input.hover_img_pos, input.hover_screen_pos)
+                        {
+                            let pane_w = if input.mode == DiffMode::SideBySide {
+                                f32::from(bounds.size.width) * 0.5
+                            } else {
+                                f32::from(bounds.size.width)
+                            };
+                            let base_scale = scale_for(pane_w, f32::from(bounds.size.height));
+                            paint_loupe(
+                                window,
+                                bounds,
+                                &input,
+                                base_scale,
+                                hover_img,
+                                cursor_screen,
+                            );
+                        }
                     });
                 },
             )
             .w_full()
             .h_full(),
         )
+        .when_some(loupe_pill, |el, (lx, ly, caption)| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(lx))
+                    .top(px(ly))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x020617dd))
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf8fafc))
+                    .child(caption),
+            )
+        })
         // Corner indicator badges
         .when(has_both && (mode == DiffMode::Swipe || mode == DiffMode::SideBySide), |el| {
             el.child(
@@ -892,5 +1162,22 @@ mod tests {
         // Center of rect is (820, 120), image center is (500, 500) -> pan_x negative, pan_y positive
         assert!((st.pan_x - (500.0 - 820.0) * st.zoom_factor).abs() < 0.01);
         assert!((st.pan_y - (500.0 - 120.0) * st.zoom_factor).abs() < 0.01);
+    }
+
+    #[test]
+    fn visible_image_rect_and_minimap_pan_are_consistent() {
+        let mut st = CompareCanvasState::default();
+        st.last_bounds
+            .set(Some(Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)))));
+        st.set_zoom(2.0);
+        st.center_on_image_point(300.0, 200.0, (1000, 800), DiffMode::RedBlue, false);
+        assert!(!st.is_fit);
+        let (x0, y0, x1, y1) = st.visible_image_rect((1000, 800), DiffMode::RedBlue);
+        let mid_x = (x0 + x1) * 0.5;
+        let mid_y = (y0 + y1) * 0.5;
+        assert!((mid_x - 300.0).abs() < 1.0, "expected center x ~300, got {mid_x}");
+        assert!((mid_y - 200.0).abs() < 1.0, "expected center y ~200, got {mid_y}");
+        assert!((x1 - x0 - 400.0).abs() < 1.0);
+        assert!((y1 - y0 - 300.0).abs() < 1.0);
     }
 }

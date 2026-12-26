@@ -1,9 +1,67 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::RenderImage;
 use image::{Rgba, RgbaImage};
 use smallvec::smallvec;
+
+use crate::settings::OverlayPalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayStyle {
+    /// Matched pixel visibility (0 = pure background so only diff lines float, 100 = full luma).
+    pub match_fade: u8,
+    pub palette: OverlayPalette,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            match_fade: 65,
+            palette: OverlayPalette::RedCyan,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoAlignResult {
+    pub dx: i32,
+    pub dy: i32,
+    pub score: f32,
+    pub elapsed_ms: u128,
+}
+
+/// Tracks reviewed (`checked`) state for each detected diff region (#1..#N).
+#[derive(Debug, Clone, Default)]
+pub struct DiffChecklistState {
+    checked: Vec<bool>,
+}
+
+impl DiffChecklistState {
+    pub fn reset(&mut self, count: usize) {
+        self.checked.clear();
+        self.checked.resize(count, false);
+    }
+
+    pub fn is_checked(&self, idx: usize) -> bool {
+        self.checked.get(idx).copied().unwrap_or(false)
+    }
+
+    pub fn toggle(&mut self, idx: usize) -> bool {
+        if let Some(slot) = self.checked.get_mut(idx) {
+            *slot = !*slot;
+            *slot
+        } else {
+            false
+        }
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        let done = self.checked.iter().filter(|&&v| v).count();
+        (done, self.checked.len())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
@@ -159,13 +217,14 @@ fn heatmap_color(t: f32) -> [u8; 3] {
 }
 
 /// Computes full visual diff analysis between `img_a` and `img_b` (with B shifted by `(dx, dy)`
-/// pixels relative to A) at difference threshold `threshold` (0..=255).
+/// pixels relative to A) at difference threshold `threshold` (0..=255) and overlay `style`.
 pub fn compute_diff(
     img_a: &RgbaImage,
     img_b: &RgbaImage,
     dx: i32,
     dy: i32,
     threshold: u8,
+    style: OverlayStyle,
 ) -> DiffAnalysis {
     let (wa, ha) = img_a.dimensions();
     let (wb, hb) = img_b.dimensions();
@@ -178,6 +237,11 @@ pub fn compute_diff(
     } else {
         [18, 20, 26]
     };
+    let fade = style.match_fade.min(100) as u32;
+    let fade_bg: u32 = if is_light_bg { 255 } else { 20 };
+    let (col_a_u8, col_b_u8) = style.palette.diff_rgb();
+    let col_a = [col_a_u8[0] as f32, col_a_u8[1] as f32, col_a_u8[2] as f32];
+    let col_b = [col_b_u8[0] as f32, col_b_u8[1] as f32, col_b_u8[2] as f32];
 
     let raw_a = img_a.as_raw();
     let raw_b = img_b.as_raw();
@@ -241,24 +305,18 @@ pub fn compute_diff(
             let out_i = row_out_off + (x as usize) * 4;
 
             if max_d <= thresh_u8 {
-                // Matched pixel: calm neutral grayscale so diffs stand out clearly
+                // Matched pixel: blend grayscale toward background by `match_fade` (0%..100%)
                 let la = luma(rgb_a) as u32;
                 let lb = luma(rgb_b) as u32;
-                let avg = ((la + lb) / 2) as u8;
-                let muted = if is_light_bg {
-                    // Gently lift dark lines toward neutral slate-gray (95..255)
-                    ((avg as u32 * 165 + 255 * 90) / 255) as u8
-                } else {
-                    // Gently dim bright lines toward calm dark neutral (16..165)
-                    ((avg as u32 * 150 + 24 * 105) / 255) as u8
-                };
+                let avg = (la + lb) / 2;
+                let muted = ((avg * fade + fade_bg * (100 - fade) + 50) / 100) as u8;
                 rb_buf[out_i] = muted;
                 rb_buf[out_i + 1] = muted;
                 rb_buf[out_i + 2] = muted;
                 rb_buf[out_i + 3] = 255;
 
                 // Heatmap matched backdrop: dark dimmed grayscale for contrast
-                let hm_bg = ((avg as u32 * 64 + 18 * 191) / 255) as u8;
+                let hm_bg = ((avg * 64 + 18 * 191) / 255) as u8;
                 hm_buf[out_i] = hm_bg;
                 hm_buf[out_i + 1] = hm_bg;
                 hm_buf[out_i + 2] = hm_bg;
@@ -268,7 +326,6 @@ pub fn compute_diff(
                 let gx = (x / cell_size) as usize;
                 grid_counts[gy * grid_w + gx] += 1;
 
-                // Red/Blue (Cyan = A only, Red = B only)
                 let la = luma(rgb_a) as i32;
                 let lb = luma(rgb_b) as i32;
                 let strength = ((max_d as f32) / 255.0).clamp(0.35, 1.0);
@@ -280,25 +337,14 @@ pub fn compute_diff(
                 } else if (la - lb).abs() >= 6 {
                     if is_light_bg { la < lb } else { la > lb }
                 } else {
-                    // Hue-only diff at similar luminance: split deterministically so it never vanishes
                     (rgb_a[1] as i32 + rgb_a[2] as i32) >= (rgb_b[1] as i32 + rgb_b[2] as i32)
                 };
 
-                let (rr, rg, rb) = if a_dominant {
-                    // Vivid Cyan (#00B8D4 -> #00E5FF)
-                    let base = if is_light_bg { 240.0 } else { 28.0 };
-                    let r = base * (1.0 - strength) + 0.0 * strength;
-                    let g = base * (1.0 - strength) + 198.0 * strength;
-                    let b = base * (1.0 - strength) + 232.0 * strength;
-                    (r as u8, g as u8, b as u8)
-                } else {
-                    // Vivid Red (#EE2E48 -> #FF3B30)
-                    let base = if is_light_bg { 240.0 } else { 28.0 };
-                    let r = base * (1.0 - strength) + 238.0 * strength;
-                    let g = base * (1.0 - strength) + 46.0 * strength;
-                    let b = base * (1.0 - strength) + 64.0 * strength;
-                    (r as u8, g as u8, b as u8)
-                };
+                let base = if is_light_bg { 240.0 } else { 28.0 };
+                let target = if a_dominant { col_a } else { col_b };
+                let rr = (base * (1.0 - strength) + target[0] * strength) as u8;
+                let rg = (base * (1.0 - strength) + target[1] * strength) as u8;
+                let rb = (base * (1.0 - strength) + target[2] * strength) as u8;
                 rb_buf[out_i] = rr;
                 rb_buf[out_i + 1] = rg;
                 rb_buf[out_i + 2] = rb;
@@ -633,6 +679,340 @@ fn draw_boxes_on_image(
     }
 }
 
+/// Builds a compact downscaled `RenderImage` of `src` (max `max_w x max_h`) for the minimap.
+pub fn build_minimap_render_image(src: &RgbaImage, max_w: u32, max_h: u32) -> Arc<RenderImage> {
+    let (sw, sh) = src.dimensions();
+    if sw <= max_w && sh <= max_h {
+        return rgba_to_render_image(src);
+    }
+    let thumb = image::imageops::thumbnail(src, max_w.max(16), max_h.max(16));
+    rgba_to_render_image(&thumb)
+}
+
+/// Builds cropped `(RenderImage, w, h)` thumbnails around each diff region for the right-hand checklist.
+pub fn build_region_thumbnails(
+    overlay: &RgbaImage,
+    regions: &[DiffRect],
+    max_thumbs: usize,
+) -> Vec<(Arc<RenderImage>, u32, u32)> {
+    let (ow, oh) = overlay.dimensions();
+    if ow == 0 || oh == 0 {
+        return Vec::new();
+    }
+    regions
+        .iter()
+        .take(max_thumbs)
+        .map(|r| {
+            let pad_x = (r.w / 4).clamp(14, 40);
+            let pad_y = (r.h / 4).clamp(14, 40);
+            let x0 = r.x.saturating_sub(pad_x);
+            let y0 = r.y.saturating_sub(pad_y);
+            let x1 = r.right().saturating_add(pad_x).min(ow);
+            let y1 = r.bottom().saturating_add(pad_y).min(oh);
+            let cw = x1.saturating_sub(x0).max(1);
+            let ch = y1.saturating_sub(y0).max(1);
+            let cropped = image::imageops::crop_imm(overlay, x0, y0, cw, ch).to_image();
+            let resized = if cw > 96 || ch > 68 {
+                image::imageops::thumbnail(&cropped, 96, 68)
+            } else {
+                cropped
+            };
+            let (rw, rh) = resized.dimensions();
+            (rgba_to_render_image(&resized), rw.max(1), rh.max(1))
+        })
+        .collect()
+}
+
+struct GrayLevel {
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+fn rgba_to_gray_level(img: &RgbaImage) -> GrayLevel {
+    let (w, h) = img.dimensions();
+    let raw = img.as_raw();
+    let mut data = Vec::with_capacity((w as usize) * (h as usize));
+    for px in raw.as_chunks::<4>().0 {
+        data.push(luma(flatten_rgb(px)));
+    }
+    GrayLevel {
+        w: w as usize,
+        h: h as usize,
+        data,
+    }
+}
+
+fn downsample_gray_2x(src: &GrayLevel) -> GrayLevel {
+    let dw = (src.w / 2).max(1);
+    let dh = (src.h / 2).max(1);
+    let mut out = vec![0u8; dw * dh];
+    for y in 0..dh {
+        let sy0 = y * 2;
+        let sy1 = (sy0 + 1).min(src.h - 1);
+        let row0 = &src.data[sy0 * src.w..(sy0 + 1) * src.w];
+        let row1 = &src.data[sy1 * src.w..(sy1 + 1) * src.w];
+        let dst_row = &mut out[y * dw..(y + 1) * dw];
+        for (x, dst) in dst_row.iter_mut().enumerate().take(dw) {
+            let sx0 = x * 2;
+            let sx1 = (sx0 + 1).min(src.w - 1);
+            let sum = row0[sx0] as u32 + row0[sx1] as u32 + row1[sx0] as u32 + row1[sx1] as u32;
+            *dst = ((sum + 2) >> 2) as u8;
+        }
+    }
+    GrayLevel {
+        w: dw,
+        h: dh,
+        data: out,
+    }
+}
+
+/// Evaluates the exact symmetric truncated-L1 alignment cost over the infinite plane
+/// (padded with `bg_luma` outside each image) via the exact identity:
+///   TotalCost(dx, dy) = E_a + E_b - sum_{(x,y) in overlap} [phi(|a-bg|) + phi(|b-bg|) - phi(|a-b|)]
+/// where `phi(d) = min(d, 96)`. Because `E_a + E_b` is constant across `(dx, dy)`, maximizing the
+/// overlap gain (minimizing `-gain / area`) cannot be cheated by pushing content off-canvas.
+fn eval_shift_cost(
+    ga: &GrayLevel,
+    gb: &GrayLevel,
+    dx: i32,
+    dy: i32,
+    stride: usize,
+    bg_luma: u8,
+) -> Option<f64> {
+    let ox0 = 0i32.max(dx);
+    let ox1 = (ga.w as i32).min(gb.w as i32 + dx);
+    let oy0 = 0i32.max(dy);
+    let oy1 = (ga.h as i32).min(gb.h as i32 + dy);
+    if ox1 - ox0 < 8 || oy1 - oy0 < 8 {
+        return None;
+    }
+
+    let step = stride.max(1) as i32;
+    let mut gain_sum = 0i64;
+    let mut y = oy0;
+    while y < oy1 {
+        let row_a = (y as usize) * ga.w;
+        let row_b = ((y - dy) as usize) * gb.w;
+        let mut x = ox0;
+        while x < ox1 {
+            let va = ga.data[row_a + x as usize];
+            let vb = gb.data[row_b + (x - dx) as usize];
+            let da = va.abs_diff(bg_luma).min(96) as i64;
+            let db = vb.abs_diff(bg_luma).min(96) as i64;
+            let dab = va.abs_diff(vb).min(96) as i64;
+            gain_sum += da + db - dab;
+            x += step;
+        }
+        y += step;
+    }
+    let norm_area = ((ga.w.max(gb.w) as f64) * (ga.h.max(gb.h) as f64) / ((step * step) as f64))
+        .max(1.0);
+    let mean_gain = gain_sum as f64 / norm_area;
+    let tie_break = 1e-4 * (dx.abs() + dy.abs()) as f64;
+    // Return negated gain so lower cost = better alignment
+    Some(-mean_gain + tie_break)
+}
+
+/// Computes normalized mean absolute difference over the overlap at the chosen shift `(dx, dy)`
+/// for reporting a `0.0..=1.0` alignment quality score.
+fn overlap_similarity_score(ga: &GrayLevel, gb: &GrayLevel, dx: i32, dy: i32) -> f32 {
+    let ox0 = 0i32.max(dx);
+    let ox1 = (ga.w as i32).min(gb.w as i32 + dx);
+    let oy0 = 0i32.max(dy);
+    let oy1 = (ga.h as i32).min(gb.h as i32 + dy);
+    if ox1 <= ox0 || oy1 <= oy0 {
+        return 0.0;
+    }
+    let step = if ga.w * ga.h > 600_000 { 2 } else { 1 };
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut y = oy0;
+    while y < oy1 {
+        let row_a = (y as usize) * ga.w;
+        let row_b = ((y - dy) as usize) * gb.w;
+        let mut x = ox0;
+        while x < ox1 {
+            sum += ga.data[row_a + x as usize].abs_diff(gb.data[row_b + (x - dx) as usize]) as u64;
+            count += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    (1.0 - (sum as f64 / (count as f64 * 255.0))).clamp(0.0, 1.0) as f32
+}
+
+/// Pure-Rust coarse-to-fine image pyramid alignment searching `[-max_shift..=max_shift]`
+/// to detect the `(dx, dy)` offset that aligns `img_b` onto `img_a`.
+pub fn auto_align_images(img_a: &RgbaImage, img_b: &RgbaImage, max_shift: i32) -> AutoAlignResult {
+    let started = Instant::now();
+    let (wa, ha) = img_a.dimensions();
+    let (wb, hb) = img_b.dimensions();
+    if wa < 16 || ha < 16 || wb < 16 || hb < 16 || max_shift <= 0 {
+        return AutoAlignResult {
+            dx: 0,
+            dy: 0,
+            score: 1.0,
+            elapsed_ms: started.elapsed().as_millis(),
+        };
+    }
+
+    let bg_luma: u8 = if estimate_is_light_background(img_a) {
+        255
+    } else {
+        20
+    };
+    let max_dx = max_shift.min((wa.min(wb) / 2) as i32);
+    let max_dy = max_shift.min((ha.min(hb) / 2) as i32);
+
+    let mut pyr_a = vec![rgba_to_gray_level(img_a)];
+    let mut pyr_b = vec![rgba_to_gray_level(img_b)];
+    let mut scales = vec![1i32];
+
+    while pyr_a.len() < 5 {
+        let cur_a = pyr_a.last().unwrap();
+        let cur_b = pyr_b.last().unwrap();
+        let cur_scale = *scales.last().unwrap();
+        let cur_min_dim = cur_a.w.min(cur_a.h).min(cur_b.w).min(cur_b.h);
+        let cur_max_dim = cur_a.w.max(cur_a.h).max(cur_b.w).max(cur_b.h);
+        let scaled_dx = (max_dx + cur_scale - 1) / cur_scale;
+        let scaled_dy = (max_dy + cur_scale - 1) / cur_scale;
+        if cur_min_dim < 64 || (scaled_dx <= 16 && scaled_dy <= 16 && cur_max_dim <= 360) {
+            break;
+        }
+        pyr_a.push(downsample_gray_2x(cur_a));
+        pyr_b.push(downsample_gray_2x(cur_b));
+        scales.push(cur_scale * 2);
+    }
+
+    // Coarsest level exhaustive search
+    let top_idx = pyr_a.len() - 1;
+    let top_scale = scales[top_idx];
+    let top_dx = (max_dx + top_scale - 1) / top_scale;
+    let top_dy = (max_dy + top_scale - 1) / top_scale;
+    let ga_top = &pyr_a[top_idx];
+    let gb_top = &pyr_b[top_idx];
+    let top_pixels = ga_top.w * ga_top.h;
+    let top_stride = if top_pixels > 45_000 { 2 } else { 1 };
+
+    let mut coarse_scores: Vec<(f64, i32, i32)> = Vec::new();
+    for dy in -top_dy..=top_dy {
+        for dx in -top_dx..=top_dx {
+            if let Some(cost) = eval_shift_cost(ga_top, gb_top, dx, dy, top_stride, bg_luma) {
+                coarse_scores.push((cost, dx, dy));
+            }
+        }
+    }
+    coarse_scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Keep up to 5 well-spaced coarse candidates plus (0, 0)
+    let mut candidates: Vec<(i32, i32)> = Vec::new();
+    for &(_, dx, dy) in &coarse_scores {
+        let far_enough = candidates
+            .iter()
+            .all(|&(cx, cy)| (cx - dx).abs().max((cy - dy).abs()) >= 2);
+        if far_enough {
+            candidates.push((dx, dy));
+            if candidates.len() >= 5 {
+                break;
+            }
+        }
+    }
+    if !candidates.contains(&(0, 0)) {
+        candidates.push((0, 0));
+    }
+
+    // Refine down through each finer pyramid level
+    let mut best_dx = 0i32;
+    let mut best_dy = 0i32;
+
+    if top_idx == 0 {
+        if let Some(&(_, dx, dy)) = coarse_scores.first() {
+            best_dx = dx;
+            best_dy = dy;
+        }
+    } else {
+        for level in (0..top_idx).rev() {
+            let ga = &pyr_a[level];
+            let gb = &pyr_b[level];
+            let scale = scales[level];
+            let lim_dx = (max_dx + scale - 1) / scale;
+            let lim_dy = (max_dy + scale - 1) / scale;
+            let pixels = ga.w * ga.h;
+            let stride = if level == 0 {
+                if pixels > 2_400_000 {
+                    3
+                } else if pixels > 600_000 {
+                    2
+                } else {
+                    1
+                }
+            } else if pixels > 120_000 {
+                2
+            } else {
+                1
+            };
+
+            let mut visited: HashSet<(i32, i32)> = HashSet::new();
+            let mut level_scores: Vec<(f64, i32, i32)> = Vec::new();
+            let radius = 3i32;
+
+            for &(cdx, cdy) in &candidates {
+                let base_x = cdx * 2;
+                let base_y = cdy * 2;
+                for oy in -radius..=radius {
+                    let dy = (base_y + oy).clamp(-lim_dy, lim_dy);
+                    for ox in -radius..=radius {
+                        let dx = (base_x + ox).clamp(-lim_dx, lim_dx);
+                        if visited.insert((dx, dy))
+                            && let Some(cost) =
+                                eval_shift_cost(ga, gb, dx, dy, stride, bg_luma)
+                        {
+                            level_scores.push((cost, dx, dy));
+                        }
+                    }
+                }
+            }
+            if visited.insert((0, 0))
+                && let Some(cost) = eval_shift_cost(ga, gb, 0, 0, stride, bg_luma)
+            {
+                level_scores.push((cost, 0, 0));
+            }
+
+            level_scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(&(_, dx, dy)) = level_scores.first() {
+                best_dx = dx;
+                best_dy = dy;
+            }
+            candidates.clear();
+            for &(_, dx, dy) in &level_scores {
+                if candidates
+                    .iter()
+                    .all(|&(cx, cy)| (cx - dx).abs().max((cy - dy).abs()) >= 2)
+                {
+                    candidates.push((dx, dy));
+                    if candidates.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let final_dx = best_dx.clamp(-max_dx, max_dx);
+    let final_dy = best_dy.clamp(-max_dy, max_dy);
+    let score = overlap_similarity_score(&pyr_a[0], &pyr_b[0], final_dx, final_dy);
+    AutoAlignResult {
+        dx: final_dx,
+        dy: final_dy,
+        score,
+        elapsed_ms: started.elapsed().as_millis(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,7 +1035,7 @@ mod tests {
         fill_rect(&mut a, 10, 10, 20, 20, Rgba([0, 0, 0, 255]));
         let b = a.clone();
 
-        let res = compute_diff(&a, &b, 0, 0, 16);
+        let res = compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default());
         assert_eq!(res.diff_pixels, 0);
         assert_eq!(res.diff_percent, 0.0);
         assert!(res.regions.is_empty());
@@ -678,7 +1058,7 @@ mod tests {
         // B-only mark -> Red
         fill_rect(&mut b, 65, 60, 12, 12, Rgba([10, 10, 10, 255]));
 
-        let res = compute_diff(&a, &b, 0, 0, 16);
+        let res = compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default());
         assert_eq!(res.diff_pixels, 12 * 12 * 2);
         assert!((res.diff_percent - 2.88).abs() < 0.05);
 
@@ -696,6 +1076,54 @@ mod tests {
     }
 
     #[test]
+    fn match_fade_and_color_presets_render_expected_colors() {
+        let mut a = white_canvas(80, 80);
+        let mut b = white_canvas(80, 80);
+        // Matched black block at (8, 8)
+        fill_rect(&mut a, 8, 8, 12, 12, Rgba([0, 0, 0, 255]));
+        fill_rect(&mut b, 8, 8, 12, 12, Rgba([0, 0, 0, 255]));
+        // A-only at (10, 40), B-only at (45, 40)
+        fill_rect(&mut a, 10, 40, 12, 12, Rgba([0, 0, 0, 255]));
+        fill_rect(&mut b, 45, 40, 12, 12, Rgba([0, 0, 0, 255]));
+
+        // Fade = 0% -> matched pixels disappear completely into white background (255,255,255)
+        let fade0 = compute_diff(
+            &a,
+            &b,
+            0,
+            0,
+            16,
+            OverlayStyle {
+                match_fade: 0,
+                palette: OverlayPalette::OrangeBlue,
+            },
+        );
+        assert_eq!(fade0.red_blue.get_pixel(12, 12).0, [255, 255, 255, 255]);
+        // Orange/Blue palette: A-only = Blue (B > R), B-only = Orange (R > G > B)
+        let a_px = fade0.red_blue.get_pixel(15, 45).0;
+        assert!(a_px[2] > a_px[0] + 120, "expected blue for A-only, got {a_px:?}");
+        let b_px = fade0.red_blue.get_pixel(50, 45).0;
+        assert!(b_px[0] > 200 && b_px[1] > 80 && b_px[2] < 40, "expected orange for B-only, got {b_px:?}");
+
+        // Fade = 100% -> matched black pixels remain pure black (0,0,0)
+        let fade100 = compute_diff(
+            &a,
+            &b,
+            0,
+            0,
+            16,
+            OverlayStyle {
+                match_fade: 100,
+                palette: OverlayPalette::MagentaCyan,
+            },
+        );
+        assert_eq!(fade100.red_blue.get_pixel(12, 12).0, [0, 0, 0, 255]);
+        // Magenta/Cyan palette: B-only = Magenta (high R & B, low G)
+        let mag_px = fade100.red_blue.get_pixel(50, 45).0;
+        assert!(mag_px[0] > 180 && mag_px[2] > 140 && mag_px[1] < 80, "expected magenta, got {mag_px:?}");
+    }
+
+    #[test]
     fn offset_compensation_aligns_shifted_image_b() {
         let mut a = white_canvas(100, 100);
         let mut b = white_canvas(100, 100);
@@ -703,15 +1131,89 @@ mod tests {
         fill_rect(&mut a, 30, 30, 20, 20, Rgba([0, 0, 0, 255]));
         fill_rect(&mut b, 27, 34, 20, 20, Rgba([0, 0, 0, 255]));
 
-        let unaligned = compute_diff(&a, &b, 0, 0, 16);
+        let unaligned = compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default());
         assert!(unaligned.diff_pixels > 100);
 
         // Apply dx = +3, dy = -4 to shift B right by 3 and up by 4 -> exact alignment!
-        let aligned = compute_diff(&a, &b, 3, -4, 16);
+        let aligned = compute_diff(&a, &b, 3, -4, 16, OverlayStyle::default());
         assert_eq!(aligned.diff_pixels, 0, "aligned white-paper drawing should have 0 diff pixels");
         let center_px = aligned.red_blue.get_pixel(35, 35).0;
         assert_eq!(center_px[0], center_px[1]);
         assert_eq!(center_px[1], center_px[2]);
+    }
+
+    #[test]
+    fn auto_align_recovers_synthetic_shift_even_with_local_diff() {
+        let mut a = white_canvas(320, 240);
+        // Asymmetric drawing features so shift is uniquely determined
+        fill_rect(&mut a, 40, 30, 180, 4, Rgba([20, 20, 20, 255]));
+        fill_rect(&mut a, 40, 30, 4, 140, Rgba([20, 20, 20, 255]));
+        fill_rect(&mut a, 120, 75, 50, 35, Rgba([40, 40, 40, 255]));
+        fill_rect(&mut a, 210, 140, 32, 32, Rgba([15, 15, 15, 255]));
+        fill_rect(&mut a, 70, 150, 90, 5, Rgba([25, 25, 25, 255]));
+
+        // Shift B by (-27, +19), meaning aligning B onto A requires dx = +27, dy = -19
+        let true_dx = 27i32;
+        let true_dy = -19i32;
+        let mut b = white_canvas(320, 240);
+        for y in 0..240i32 {
+            for x in 0..320i32 {
+                let ax = x + true_dx;
+                let ay = y + true_dy;
+                if (0..320).contains(&ax) && (0..240).contains(&ay) {
+                    b.put_pixel(x as u32, y as u32, *a.get_pixel(ax as u32, ay as u32));
+                }
+            }
+        }
+        // Add an extra revision-only block in B to simulate a real design change
+        fill_rect(&mut b, 240, 40, 24, 24, Rgba([10, 10, 10, 255]));
+
+        let res = auto_align_images(&a, &b, 120);
+        assert_eq!(
+            (res.dx, res.dy),
+            (true_dx, true_dy),
+            "expected ({true_dx}, {true_dy}), got ({}, {})",
+            res.dx,
+            res.dy
+        );
+        assert!(res.score > 0.9);
+
+        // Identical images must return (0, 0)
+        let same = auto_align_images(&a, &a, 120);
+        assert_eq!((same.dx, same.dy), (0, 0));
+
+        // Sparse drawing with wide white margins + real local diff must NOT degenerate to edge shift
+        let mut sparse_a = white_canvas(200, 200);
+        fill_rect(&mut sparse_a, 80, 80, 36, 4, Rgba([0, 0, 0, 255]));
+        fill_rect(&mut sparse_a, 80, 80, 4, 36, Rgba([0, 0, 0, 255]));
+        let mut sparse_b = white_canvas(200, 200);
+        // Shift by (-14, +11) -> aligning requires dx = -14, dy = +11
+        fill_rect(&mut sparse_b, 94, 69, 36, 4, Rgba([0, 0, 0, 255]));
+        fill_rect(&mut sparse_b, 94, 69, 4, 36, Rgba([0, 0, 0, 255]));
+        // Add a real extra mark in B
+        fill_rect(&mut sparse_b, 120, 95, 10, 10, Rgba([0, 0, 0, 255]));
+        let sparse_res = auto_align_images(&sparse_a, &sparse_b, 100);
+        assert_eq!((sparse_res.dx, sparse_res.dy), (-14, 11));
+    }
+
+    #[test]
+    fn checklist_state_tracks_toggle_progress_and_reset() {
+        let mut st = DiffChecklistState::default();
+        st.reset(3);
+        assert_eq!(st.progress(), (0, 3));
+        assert!(!st.is_checked(1));
+        assert!(st.toggle(1));
+        assert!(st.is_checked(1));
+        assert_eq!(st.progress(), (1, 3));
+        assert!(st.toggle(2));
+        assert_eq!(st.progress(), (2, 3));
+        assert!(!st.toggle(1));
+        assert_eq!(st.progress(), (1, 3));
+        // Out-of-bounds toggle is a safe no-op
+        assert!(!st.toggle(99));
+        assert_eq!(st.progress(), (1, 3));
+        st.reset(0);
+        assert_eq!(st.progress(), (0, 0));
     }
 
     #[test]
@@ -722,7 +1224,7 @@ mod tests {
         fill_rect(&mut b, 20, 20, 16, 16, Rgba([0, 0, 0, 255]));
         fill_rect(&mut b, 140, 130, 20, 18, Rgba([0, 0, 0, 255]));
 
-        let res = compute_diff(&a, &b, 0, 0, 16);
+        let res = compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default());
         assert_eq!(res.regions.len(), 2, "expected 2 clustered regions, got {:?}", res.regions);
         assert!(res.regions[0].y < res.regions[1].y);
 
@@ -739,8 +1241,8 @@ mod tests {
         let a = RgbaImage::from_pixel(40, 40, Rgba([200, 200, 200, 255]));
         let b = RgbaImage::from_pixel(40, 40, Rgba([210, 210, 210, 255]));
 
-        assert_eq!(compute_diff(&a, &b, 0, 0, 5).diff_pixels, 1600);
-        assert_eq!(compute_diff(&a, &b, 0, 0, 16).diff_pixels, 0);
+        assert_eq!(compute_diff(&a, &b, 0, 0, 5, OverlayStyle::default()).diff_pixels, 1600);
+        assert_eq!(compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default()).diff_pixels, 0);
     }
 
     #[test]
@@ -748,7 +1250,7 @@ mod tests {
         let a = white_canvas(60, 40);
         let mut b = white_canvas(60, 40);
         fill_rect(&mut b, 20, 10, 10, 10, Rgba([0, 0, 0, 255]));
-        let analysis = compute_diff(&a, &b, 0, 0, 16);
+        let analysis = compute_diff(&a, &b, 0, 0, 16, OverlayStyle::default());
 
         for mode in DiffMode::ALL {
             let exported = render_export_image(&a, &b, &analysis, mode, 0, 0, 0.5, true, true, Some(0));

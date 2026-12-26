@@ -10,6 +10,32 @@ pub enum SlotId {
     B,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteAction {
+    SetA,
+    SetB,
+    ShiftBToAAndSetB,
+}
+
+/// Determines which slot receives a pasted image/file:
+/// - Explicit slot overrides automatic routing.
+/// - Otherwise: empty A -> A, A occupied & B empty -> B, both occupied -> shift B -> A and put new in B.
+pub fn next_paste_action(has_a: bool, has_b: bool, explicit_slot: Option<SlotId>) -> PasteAction {
+    match explicit_slot {
+        Some(SlotId::A) => PasteAction::SetA,
+        Some(SlotId::B) => PasteAction::SetB,
+        None => {
+            if !has_a {
+                PasteAction::SetA
+            } else if !has_b {
+                PasteAction::SetB
+            } else {
+                PasteAction::ShiftBToAAndSetB
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocKind {
     Image,
@@ -29,6 +55,14 @@ pub struct LoadedDoc {
 }
 
 impl LoadedDoc {
+    pub fn from_clipboard_image(display_name: impl Into<String>, rgba: RgbaImage) -> Self {
+        Self {
+            path: PathBuf::from("clipboard.png"),
+            display_name: display_name.into(),
+            kind: DocKind::Image,
+            rgba,
+        }
+    }
     pub fn is_pdf(&self) -> bool {
         matches!(self.kind, DocKind::Pdf { .. })
     }
@@ -124,5 +158,28 @@ mod tests {
         assert!(!is_supported_path(Path::new("board.dxf")));
         assert!(is_pdf_path(Path::new("spec_revB.PDF")));
         assert!(!is_pdf_path(Path::new("board.png")));
+    }
+
+    #[test]
+    fn paste_action_state_machine_handles_auto_and_explicit_slots() {
+        // Auto routing: empty -> A -> B -> Shift(B->A, new->B)
+        assert_eq!(next_paste_action(false, false, None), PasteAction::SetA);
+        assert_eq!(next_paste_action(true, false, None), PasteAction::SetB);
+        assert_eq!(
+            next_paste_action(true, true, None),
+            PasteAction::ShiftBToAAndSetB
+        );
+        // Only B filled, A empty -> fills A
+        assert_eq!(next_paste_action(false, true, None), PasteAction::SetA);
+
+        // Explicit slot always targets that slot
+        assert_eq!(
+            next_paste_action(true, true, Some(SlotId::A)),
+            PasteAction::SetA
+        );
+        assert_eq!(
+            next_paste_action(false, false, Some(SlotId::B)),
+            PasteAction::SetB
+        );
     }
 }

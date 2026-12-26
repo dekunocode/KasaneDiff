@@ -1,21 +1,29 @@
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, CursorStyle, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, RenderImage, ScrollEvent, SharedString,
-    Window, div, prelude::*, px, rgb, rgba,
+    App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, ExternalPaths,
+    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Window, canvas,
+    div, fill, point, prelude::*, px, quad, rgb, rgba, size,
 };
 
 use crate::diff_engine::{
-    DiffAnalysis, DiffMode, compute_diff, render_export_image, rgba_to_render_image,
-    step_region_index,
+    DiffAnalysis, DiffChecklistState, DiffMode, OverlayStyle, auto_align_images,
+    build_minimap_render_image, build_region_thumbnails, compute_diff, render_export_image,
+    rgba_to_render_image, step_region_index,
 };
 use crate::i18n::Texts;
-use crate::loader::{LoadedDoc, SlotId, is_supported_path, load_document};
+use crate::loader::{
+    LoadedDoc, PasteAction, SlotId, is_supported_path, load_document, next_paste_action,
+};
 use crate::pdf_runtime::PdfPageSync;
-use crate::settings::{AppSettings, StoredWindowBounds, ThemeMode, save_settings};
+use crate::settings::{
+    AppSettings, LoupeMode, OverlayPalette, StoredWindowBounds, ThemeMode, save_settings,
+};
 use crate::ui::compare_canvas::{
     CompareCanvasState, CompareDragKind, ComparePaintInput, render_compare_canvas,
 };
@@ -23,7 +31,10 @@ use crate::ui::theme::{SimpleTooltip, Theme};
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress, VerifiedUpdate,
 };
-use crate::win32::{HwndHandle, copy_rgba_to_clipboard_cf_dib, extract_hwnd};
+use crate::win32::{
+    ClipboardPayload, HwndHandle, copy_rgba_to_clipboard_cf_dib, extract_hwnd,
+    read_clipboard_payload,
+};
 
 #[derive(Debug, Clone)]
 enum UpdateUiState {
@@ -60,9 +71,22 @@ pub struct KasaneDiffView {
     analysis: Option<Arc<DiffAnalysis>>,
     render_red_blue: Option<Arc<RenderImage>>,
     render_heatmap: Option<Arc<RenderImage>>,
+    render_minimap: Option<Arc<RenderImage>>,
+    region_thumbs: Vec<(Arc<RenderImage>, u32, u32)>,
+    checklist: DiffChecklistState,
     mode: DiffMode,
     offset_b: (i32, i32),
     active_region: Option<usize>,
+
+    // Loupe state (toggle via L / toolbar, or temporary right-drag hold)
+    loupe_enabled: bool,
+    loupe_hold: bool,
+
+    // Interactive slider & minimap drag states
+    is_dragging_fade: bool,
+    fade_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    is_dragging_minimap: bool,
+    minimap_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 
     // Blink state
     blink_auto: bool,
@@ -76,9 +100,12 @@ pub struct KasaneDiffView {
     load_gen_a: u64,
     load_gen_b: u64,
     diff_gen: u64,
+    align_gen: u64,
+    paste_seq: u64,
     is_loading_a: bool,
     is_loading_b: bool,
     is_diffing: bool,
+    is_aligning: bool,
     is_drag_over: bool,
     is_dialog_open: bool,
 
@@ -115,9 +142,18 @@ impl KasaneDiffView {
             analysis: None,
             render_red_blue: None,
             render_heatmap: None,
+            render_minimap: None,
+            region_thumbs: Vec::new(),
+            checklist: DiffChecklistState::default(),
             mode: DiffMode::RedBlue,
             offset_b: (0, 0),
             active_region: None,
+            loupe_enabled: false,
+            loupe_hold: false,
+            is_dragging_fade: false,
+            fade_slider_bounds: Rc::new(Cell::new(None)),
+            is_dragging_minimap: false,
+            minimap_bounds: Rc::new(Cell::new(None)),
             blink_auto: true,
             blink_show_b: false,
             blink_gen: 0,
@@ -125,9 +161,12 @@ impl KasaneDiffView {
             load_gen_a: 0,
             load_gen_b: 0,
             diff_gen: 0,
+            align_gen: 0,
+            paste_seq: 0,
             is_loading_a: false,
             is_loading_b: false,
             is_diffing: false,
+            is_aligning: false,
             is_drag_over: false,
             is_dialog_open: false,
             toast: None,
@@ -185,7 +224,16 @@ impl KasaneDiffView {
     }
 
     fn is_busy(&self) -> bool {
-        self.is_loading_a || self.is_loading_b || self.is_diffing
+        self.is_loading_a || self.is_loading_b || self.is_diffing || self.is_aligning
+    }
+
+    fn loupe_active(&self) -> bool {
+        self.loupe_enabled || self.loupe_hold
+    }
+
+    fn cancel_in_flight_align(&mut self) {
+        self.align_gen = self.align_gen.wrapping_add(1);
+        self.is_aligning = false;
     }
 
     fn canvas_size(&self) -> (u32, u32) {
@@ -303,6 +351,7 @@ impl KasaneDiffView {
     }
 
     fn load_single_slot(&mut self, slot: SlotId, path: PathBuf, cx: &mut Context<Self>) {
+        self.cancel_in_flight_align();
         let dpi = self.settings.pdf_dpi;
         let page_idx = match slot {
             SlotId::A => {
@@ -381,6 +430,7 @@ impl KasaneDiffView {
     }
 
     fn load_pair(&mut self, path_a: PathBuf, path_b: PathBuf, cx: &mut Context<Self>) {
+        self.cancel_in_flight_align();
         let dpi = self.settings.pdf_dpi;
         self.load_gen_a = self.load_gen_a.wrapping_add(1);
         self.load_gen_b = self.load_gen_b.wrapping_add(1);
@@ -580,6 +630,11 @@ impl KasaneDiffView {
         if !self.has_any() {
             return;
         }
+        self.cancel_in_flight_align();
+        self.load_gen_a = self.load_gen_a.wrapping_add(1);
+        self.load_gen_b = self.load_gen_b.wrapping_add(1);
+        self.is_loading_a = false;
+        self.is_loading_b = false;
         std::mem::swap(&mut self.doc_a, &mut self.doc_b);
         std::mem::swap(&mut self.render_a, &mut self.render_b);
         std::mem::swap(&mut self.pdf_sync.offset_a, &mut self.pdf_sync.offset_b);
@@ -591,13 +646,177 @@ impl KasaneDiffView {
     }
 
     // =========================================================================
-    // Diff Computation, Navigation, Offset, Blink
+    // Clipboard Paste (Ctrl+V 2-tap Auto-Shift + Explicit A/B Slot Paste)
     // =========================================================================
+    fn paste_from_clipboard(&mut self, explicit_slot: Option<SlotId>, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = read_clipboard_payload();
+            let _ = tx.send_blocking(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.is_modal_blocking() {
+                    return;
+                }
+                match res {
+                    Ok(ClipboardPayload::Files(paths)) => {
+                        let valid: Vec<PathBuf> = paths
+                            .into_iter()
+                            .filter(|p| p.is_file() && is_supported_path(p))
+                            .collect();
+                        if valid.is_empty() {
+                            let msg = view.loc().toast_clipboard_empty().to_string();
+                            view.show_toast(msg, true, cx);
+                            return;
+                        }
+                        if explicit_slot.is_none() && valid.len() >= 2 {
+                            view.cancel_in_flight_align();
+                            view.load_paths_auto(valid, None, cx);
+                            return;
+                        }
+                        let path = valid.into_iter().next().unwrap();
+                        let action = next_paste_action(
+                            view.doc_a.is_some(),
+                            view.doc_b.is_some(),
+                            explicit_slot,
+                        );
+                        view.cancel_in_flight_align();
+                        match action {
+                            PasteAction::SetA => {
+                                view.load_single_slot(SlotId::A, path, cx);
+                                let msg = view.loc().toast_pasted_a().to_string();
+                                view.show_toast(msg, false, cx);
+                            }
+                            PasteAction::SetB => {
+                                view.load_single_slot(SlotId::B, path, cx);
+                                let msg = view.loc().toast_pasted_b().to_string();
+                                view.show_toast(msg, false, cx);
+                            }
+                            PasteAction::ShiftBToAAndSetB => {
+                                view.doc_a = view.doc_b.take();
+                                view.render_a = view.render_b.take();
+                                view.pdf_sync.offset_a = view.pdf_sync.offset_b;
+                                view.load_single_slot(SlotId::B, path, cx);
+                                let msg = view.loc().toast_pasted_shift().to_string();
+                                view.show_toast(msg, false, cx);
+                            }
+                        }
+                    }
+                    Ok(ClipboardPayload::Image(rgba)) => {
+                        view.cancel_in_flight_align();
+                        view.paste_seq = view.paste_seq.wrapping_add(1);
+                        let name = view.loc().clipboard_doc_name(view.paste_seq);
+                        let tex = rgba_to_render_image(&rgba);
+                        let doc = Arc::new(LoadedDoc::from_clipboard_image(name, rgba));
+                        let action = next_paste_action(
+                            view.doc_a.is_some(),
+                            view.doc_b.is_some(),
+                            explicit_slot,
+                        );
+                        let toast_msg = match action {
+                            PasteAction::SetA => {
+                                view.load_gen_a = view.load_gen_a.wrapping_add(1);
+                                view.is_loading_a = false;
+                                view.doc_a = Some(doc);
+                                view.render_a = Some(tex);
+                                view.pdf_sync.offset_a = 0;
+                                view.loc().toast_pasted_a().to_string()
+                            }
+                            PasteAction::SetB => {
+                                view.load_gen_b = view.load_gen_b.wrapping_add(1);
+                                view.is_loading_b = false;
+                                view.doc_b = Some(doc);
+                                view.render_b = Some(tex);
+                                view.pdf_sync.offset_b = 0;
+                                view.loc().toast_pasted_b().to_string()
+                            }
+                            PasteAction::ShiftBToAAndSetB => {
+                                view.load_gen_a = view.load_gen_a.wrapping_add(1);
+                                view.load_gen_b = view.load_gen_b.wrapping_add(1);
+                                view.is_loading_a = false;
+                                view.is_loading_b = false;
+                                view.doc_a = view.doc_b.take();
+                                view.render_a = view.render_b.take();
+                                view.pdf_sync.offset_a = view.pdf_sync.offset_b;
+                                view.doc_b = Some(doc);
+                                view.render_b = Some(tex);
+                                view.pdf_sync.offset_b = 0;
+                                view.loc().toast_pasted_shift().to_string()
+                            }
+                        };
+                        view.offset_b = (0, 0);
+                        view.active_region = None;
+                        view.canvas.reset_fit();
+                        view.schedule_diff_recompute(cx);
+                        view.ensure_blink_loop(cx);
+                        view.show_toast(toast_msg, false, cx);
+                    }
+                    Err(_) => {
+                        let msg = view.loc().toast_clipboard_empty().to_string();
+                        view.show_toast(msg, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // Auto-Align, Diff Computation, Checklist, Minimap, Loupe, Fade & Palette
+    // =========================================================================
+    fn run_auto_align(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || !self.has_both() || self.is_aligning {
+            return;
+        }
+        let (Some(doc_a), Some(doc_b)) = (self.doc_a.clone(), self.doc_b.clone()) else {
+            return;
+        };
+        self.align_gen = self.align_gen.wrapping_add(1);
+        let expected_gen = self.align_gen;
+        self.is_aligning = true;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = auto_align_images(&doc_a.rgba, &doc_b.rgba, 120);
+            let _ = tx.send_blocking(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.align_gen != expected_gen {
+                    return;
+                }
+                view.is_aligning = false;
+                view.offset_b = (res.dx, res.dy);
+                view.schedule_diff_recompute(cx);
+                let msg = view.loc().toast_auto_aligned(res.dx, res.dy, res.elapsed_ms);
+                view.show_toast(msg, false, cx);
+            });
+        })
+        .detach();
+    }
+
     fn schedule_diff_recompute(&mut self, cx: &mut Context<Self>) {
         let (Some(doc_a), Some(doc_b)) = (self.doc_a.clone(), self.doc_b.clone()) else {
             self.analysis = None;
             self.render_red_blue = None;
             self.render_heatmap = None;
+            self.render_minimap = None;
+            self.region_thumbs.clear();
+            self.checklist.reset(0);
             self.active_region = None;
             cx.notify();
             return;
@@ -605,6 +824,10 @@ impl KasaneDiffView {
 
         let (dx, dy) = self.offset_b;
         let threshold = self.settings.diff_threshold;
+        let style = OverlayStyle {
+            match_fade: self.settings.match_fade,
+            palette: self.settings.overlay_palette,
+        };
         self.diff_gen = self.diff_gen.wrapping_add(1);
         let expected_gen = self.diff_gen;
         self.is_diffing = true;
@@ -612,14 +835,16 @@ impl KasaneDiffView {
 
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let analysis = compute_diff(&doc_a.rgba, &doc_b.rgba, dx, dy, threshold);
+            let analysis = compute_diff(&doc_a.rgba, &doc_b.rgba, dx, dy, threshold, style);
             let rb_tex = rgba_to_render_image(&analysis.red_blue);
             let hm_tex = rgba_to_render_image(&analysis.heatmap);
-            let _ = tx.send_blocking((Arc::new(analysis), rb_tex, hm_tex));
+            let mm_tex = build_minimap_render_image(&analysis.red_blue, 220, 150);
+            let thumbs = build_region_thumbnails(&analysis.red_blue, &analysis.regions, 80);
+            let _ = tx.send_blocking((Arc::new(analysis), rb_tex, hm_tex, mm_tex, thumbs));
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((analysis, rb_tex, hm_tex)) = rx.recv().await else {
+            let Ok((analysis, rb_tex, hm_tex, mm_tex, thumbs)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
@@ -627,6 +852,13 @@ impl KasaneDiffView {
                     return;
                 }
                 view.is_diffing = false;
+                let same_regions = view
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|prev| prev.regions == analysis.regions);
+                if !same_regions {
+                    view.checklist.reset(analysis.regions.len());
+                }
                 let region_count = analysis.regions.len();
                 if let Some(cur) = view.active_region
                     && cur >= region_count
@@ -636,6 +868,8 @@ impl KasaneDiffView {
                 view.analysis = Some(analysis);
                 view.render_red_blue = Some(rb_tex);
                 view.render_heatmap = Some(hm_tex);
+                view.render_minimap = Some(mm_tex);
+                view.region_thumbs = thumbs;
                 cx.notify();
             });
         })
@@ -711,6 +945,7 @@ impl KasaneDiffView {
         if !self.has_both() {
             return;
         }
+        self.cancel_in_flight_align();
         self.offset_b.0 = (self.offset_b.0 + dx).clamp(-2000, 2000);
         self.offset_b.1 = (self.offset_b.1 + dy).clamp(-2000, 2000);
         self.schedule_diff_recompute(cx);
@@ -720,10 +955,126 @@ impl KasaneDiffView {
         if self.offset_b == (0, 0) {
             return;
         }
+        self.cancel_in_flight_align();
         self.offset_b = (0, 0);
         self.schedule_diff_recompute(cx);
         let msg = self.loc().toast_offset_reset().to_string();
         self.show_toast(msg, false, cx);
+    }
+
+    fn set_match_fade(&mut self, fade: u8, persist: bool, cx: &mut Context<Self>) {
+        let clamped = fade.min(100);
+        if self.settings.match_fade == clamped {
+            if persist {
+                save_settings(&self.settings);
+            }
+            return;
+        }
+        self.settings.match_fade = clamped;
+        if persist {
+            save_settings(&self.settings);
+        }
+        self.schedule_diff_recompute(cx);
+        cx.notify();
+    }
+
+    fn update_fade_from_mouse_x(&mut self, mouse_x: Pixels, persist: bool, cx: &mut Context<Self>) {
+        if let Some(b) = self.fade_slider_bounds.get() {
+            let w = f32::from(b.size.width).max(1.0);
+            let t = ((f32::from(mouse_x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+            let val = (t * 100.0).round() as u8;
+            self.set_match_fade(val, persist, cx);
+        }
+    }
+
+    fn set_overlay_palette(&mut self, palette: OverlayPalette, cx: &mut Context<Self>) {
+        if self.settings.overlay_palette == palette {
+            return;
+        }
+        self.settings.overlay_palette = palette;
+        save_settings(&self.settings);
+        self.schedule_diff_recompute(cx);
+        cx.notify();
+    }
+
+    fn toggle_loupe(&mut self, cx: &mut Context<Self>) {
+        if !self.has_both() {
+            return;
+        }
+        self.loupe_enabled = !self.loupe_enabled;
+        cx.notify();
+    }
+
+    fn set_loupe_mode(&mut self, mode: LoupeMode, cx: &mut Context<Self>) {
+        if self.settings.loupe_mode == mode {
+            return;
+        }
+        self.settings.loupe_mode = mode;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn cycle_loupe_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.settings.loupe_mode.next();
+        self.set_loupe_mode(next, cx);
+    }
+
+    fn toggle_checklist(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_checklist = !self.settings.show_checklist;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_minimap = !self.settings.show_minimap;
+        save_settings(&self.settings);
+        cx.notify();
+    }
+
+    fn jump_to_region_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(ref analysis) = self.analysis else {
+            return;
+        };
+        let Some(&rect) = analysis.regions.get(idx) else {
+            return;
+        };
+        self.active_region = Some(idx);
+        let csize = (analysis.canvas_w, analysis.canvas_h);
+        self.canvas.jump_to_rect(rect, csize, self.mode);
+        if !self.settings.show_boxes {
+            self.settings.show_boxes = true;
+            save_settings(&self.settings);
+        }
+        cx.notify();
+    }
+
+    fn toggle_region_checked(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.checklist.toggle(idx);
+        cx.notify();
+    }
+
+    fn navigate_minimap_from_mouse(
+        &mut self,
+        mouse_pos: Point<Pixels>,
+        zoom_in_if_fit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.minimap_bounds.get() else {
+            return;
+        };
+        let csize = self.canvas_size();
+        if csize.0 == 0 || csize.1 == 0 {
+            return;
+        }
+        let bw = f32::from(bounds.size.width).max(1.0);
+        let bh = f32::from(bounds.size.height).max(1.0);
+        let u = ((f32::from(mouse_pos.x) - f32::from(bounds.origin.x)) / bw).clamp(0.0, 1.0);
+        let v = ((f32::from(mouse_pos.y) - f32::from(bounds.origin.y)) / bh).clamp(0.0, 1.0);
+        let ix = u * csize.0 as f32;
+        let iy = v * csize.1 as f32;
+        self.canvas
+            .center_on_image_point(ix, iy, csize, self.mode, zoom_in_if_fit);
+        cx.notify();
     }
 
     fn adjust_threshold(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -1059,6 +1410,34 @@ impl KasaneDiffView {
         cx.notify();
     }
 
+    fn on_canvas_right_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.is_modal_blocking() || !self.has_both() {
+            return;
+        }
+        self.loupe_hold = true;
+        self.canvas
+            .update_hover_pos(ev.position, self.canvas_size(), self.mode);
+        cx.notify();
+    }
+
+    fn on_root_right_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loupe_hold {
+            self.loupe_hold = false;
+            cx.notify();
+        }
+    }
+
     fn on_root_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -1070,6 +1449,14 @@ impl KasaneDiffView {
             cx.notify();
         }
         if self.is_modal_blocking() {
+            return;
+        }
+        if self.is_dragging_fade {
+            self.update_fade_from_mouse_x(ev.position.x, false, cx);
+            return;
+        }
+        if self.is_dragging_minimap {
+            self.navigate_minimap_from_mouse(ev.position, false, cx);
             return;
         }
         match self.canvas.drag_kind {
@@ -1088,11 +1475,29 @@ impl KasaneDiffView {
                 }
             }
             CompareDragKind::None => {
-                if self.mode == DiffMode::SideBySide && self.has_both() {
-                    let prev = self.canvas.hover_img_pos;
-                    self.canvas
-                        .update_hover_pos(ev.position, self.canvas_size(), self.mode);
-                    if self.canvas.hover_img_pos != prev {
+                if self.has_both() && (self.mode == DiffMode::SideBySide || self.loupe_active()) {
+                    let over_minimap = self.settings.show_minimap
+                        && self.minimap_bounds.get().is_some_and(|mb| {
+                            let mx = f32::from(ev.position.x);
+                            let my = f32::from(ev.position.y);
+                            let x0 = f32::from(mb.origin.x) - 8.0;
+                            let y0 = f32::from(mb.origin.y) - 28.0;
+                            let x1 = f32::from(mb.origin.x) + f32::from(mb.size.width) + 8.0;
+                            let y1 = f32::from(mb.origin.y) + f32::from(mb.size.height) + 8.0;
+                            mx >= x0 && mx <= x1 && my >= y0 && my <= y1
+                        });
+                    let prev_img = self.canvas.hover_img_pos;
+                    let prev_scr = self.canvas.hover_screen_pos;
+                    if over_minimap {
+                        self.canvas.hover_img_pos = None;
+                        self.canvas.hover_screen_pos = None;
+                    } else {
+                        self.canvas
+                            .update_hover_pos(ev.position, self.canvas_size(), self.mode);
+                    }
+                    if self.canvas.hover_img_pos != prev_img
+                        || self.canvas.hover_screen_pos != prev_scr
+                    {
                         cx.notify();
                     }
                 }
@@ -1106,9 +1511,22 @@ impl KasaneDiffView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
+        if self.is_dragging_fade {
+            self.is_dragging_fade = false;
+            save_settings(&self.settings);
+            changed = true;
+        }
+        if self.is_dragging_minimap {
+            self.is_dragging_minimap = false;
+            changed = true;
+        }
         if self.canvas.drag_kind != CompareDragKind::None {
             self.canvas.drag_kind = CompareDragKind::None;
             self.canvas.last_mouse = None;
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1145,6 +1563,9 @@ impl KasaneDiffView {
             {
                 self.update_modal_open = false;
                 cx.notify();
+            } else if self.loupe_enabled {
+                self.loupe_enabled = false;
+                cx.notify();
             }
             return;
         }
@@ -1154,9 +1575,18 @@ impl KasaneDiffView {
         }
 
         if mods.control {
+            if mods.shift {
+                match key {
+                    "a" | "A" => self.paste_from_clipboard(Some(SlotId::A), cx),
+                    "b" | "B" => self.paste_from_clipboard(Some(SlotId::B), cx),
+                    _ => {}
+                }
+                return;
+            }
             match key {
                 "s" | "S" => self.save_diff_png_dialog(cx),
                 "c" | "C" => self.copy_diff_to_clipboard(cx),
+                "v" | "V" => self.paste_from_clipboard(None, cx),
                 "1" => {
                     self.canvas.set_zoom(1.0);
                     cx.notify();
@@ -1181,6 +1611,16 @@ impl KasaneDiffView {
             "3" => self.set_mode(DiffMode::SideBySide, cx),
             "4" => self.set_mode(DiffMode::Blink, cx),
             "5" => self.set_mode(DiffMode::Heatmap, cx),
+            "a" | "A" => self.run_auto_align(cx),
+            "l" | "L" => {
+                if mods.shift {
+                    self.cycle_loupe_mode(cx);
+                } else {
+                    self.toggle_loupe(cx);
+                }
+            }
+            "d" | "D" => self.toggle_checklist(cx),
+            "m" | "M" => self.toggle_minimap(cx),
             "up" => self.nudge_offset(0, -step, cx),
             "down" => self.nudge_offset(0, step, cx),
             "left" => self.nudge_offset(-step, 0, cx),
@@ -1229,6 +1669,8 @@ impl KasaneDiffView {
             .unwrap_or_else(|| loc.open_b().to_string());
 
         let swap_tip: SharedString = loc.swap_tip().into();
+        let paste_a_tip: SharedString = loc.paste_a_tip().into();
+        let paste_b_tip: SharedString = loc.paste_b_tip().into();
         let export_tip: SharedString = loc.export_png_tip().into();
         let copy_tip: SharedString = loc.copy_img_tip().into();
         let lang_tip: SharedString = loc.lang_tip().into();
@@ -1263,12 +1705,12 @@ impl KasaneDiffView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            // Left: File A / Swap / File B
+            // Left: File A / Paste A / Swap / File B / Paste B
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .flex_shrink_0()
                     .child(
                         div()
@@ -1294,6 +1736,31 @@ impl KasaneDiffView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(t.text_primary)
                                     .child(label_a),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-paste-a")
+                            .h(px(28.0))
+                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.bg_control_hover).border_color(t.slot_a))
+                            .tooltip(move |_, cx| SimpleTooltip::build(paste_a_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste_from_clipboard(Some(SlotId::A), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_secondary)
+                                    .child(loc.paste_btn()),
                             ),
                     )
                     .child(
@@ -1338,6 +1805,31 @@ impl KasaneDiffView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(t.text_primary)
                                     .child(label_b),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-paste-b")
+                            .h(px(28.0))
+                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.bg_control_hover).border_color(t.slot_b))
+                            .tooltip(move |_, cx| SimpleTooltip::build(paste_b_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste_from_clipboard(Some(SlotId::B), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_secondary)
+                                    .child(loc.paste_btn()),
                             ),
                     ),
             )
@@ -1544,6 +2036,17 @@ impl KasaneDiffView {
         let prev_tip: SharedString = loc.prev_diff_tip().into();
         let next_tip: SharedString = loc.next_diff_tip().into();
         let reset_tip: SharedString = loc.offset_reset_tip().into();
+        let align_tip: SharedString = loc.auto_align_tip().into();
+        let loupe_tip: SharedString = loc.loupe_tip().into();
+        let checklist_tip: SharedString = loc.checklist_tip().into();
+        let minimap_tip: SharedString = loc.minimap_tip().into();
+        let loupe_on = self.loupe_active();
+        let (checked_cnt, total_cnt) = self.checklist.progress();
+        let checklist_lbl = if has_both && total_cnt > 0 {
+            format!("{} {checked_cnt}/{total_cnt}", loc.checklist_btn())
+        } else {
+            loc.checklist_btn().to_string()
+        };
 
         div()
             .w_full()
@@ -1555,8 +2058,8 @@ impl KasaneDiffView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            // Left: Zoom controls + Blink auto pill (when Blink active)
+            .gap(px(6.0))
+            // Left: Zoom controls + Loupe toggle + Blink auto pill
             .child(
                 div()
                     .flex()
@@ -1589,7 +2092,7 @@ impl KasaneDiffView {
                     )))
                     .child(
                         div()
-                            .min_w(px(38.0))
+                            .min_w(px(36.0))
                             .flex()
                             .justify_center()
                             .text_size(px(11.0))
@@ -1602,6 +2105,11 @@ impl KasaneDiffView {
                             cx.notify();
                         },
                     )))
+                    .child(
+                        mini_btn("btn-loupe", loc.loupe_label(), loupe_on, t)
+                            .tooltip(move |_, cx| SimpleTooltip::build(loupe_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_loupe(cx))),
+                    )
                     .when(self.mode == DiffMode::Blink, |el| {
                         let lbl = if self.blink_auto {
                             loc.blink_auto_on()
@@ -1729,7 +2237,7 @@ impl KasaneDiffView {
                             }),
                     ),
             )
-            // Right: B 1px offset nudge controls
+            // Right: Auto-Align + B 1px offset nudge + Checklist & Minimap toggles
             .child(
                 div()
                     .flex()
@@ -1737,8 +2245,23 @@ impl KasaneDiffView {
                     .gap(px(2.0))
                     .flex_shrink_0()
                     .child(
+                        mini_btn(
+                            "btn-auto-align",
+                            if self.is_aligning {
+                                loc.auto_align_busy()
+                            } else {
+                                loc.auto_align_label()
+                            },
+                            self.is_aligning,
+                            t,
+                        )
+                        .mr(px(3.0))
+                        .tooltip(move |_, cx| SimpleTooltip::build(align_tip.clone(), t, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.run_auto_align(cx))),
+                    )
+                    .child(
                         div()
-                            .mr(px(3.0))
+                            .mr(px(2.0))
                             .text_size(px(11.0))
                             .text_color(if self.offset_b != (0, 0) {
                                 t.accent
@@ -1763,8 +2286,792 @@ impl KasaneDiffView {
                         mini_btn("btn-off-reset", "0", self.offset_b != (0, 0), t)
                             .tooltip(move |_, cx| SimpleTooltip::build(reset_tip.clone(), t, cx))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_offset(cx))),
+                    )
+                    .child(
+                        mini_btn(
+                            "btn-checklist-toggle",
+                            checklist_lbl,
+                            has_both && self.settings.show_checklist,
+                            t,
+                        )
+                        .ml(px(4.0))
+                        .tooltip(move |_, cx| SimpleTooltip::build(checklist_tip.clone(), t, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_checklist(cx))),
+                    )
+                    .child(
+                        mini_btn(
+                            "btn-minimap-toggle",
+                            loc.minimap_btn(),
+                            has_both && self.settings.show_minimap,
+                            t,
+                        )
+                        .tooltip(move |_, cx| SimpleTooltip::build(minimap_tip.clone(), t, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_minimap(cx))),
                     ),
             )
+    }
+
+    fn render_overlay_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let show_overlay = self.mode == DiffMode::RedBlue;
+        let show_loupe = self.loupe_active();
+        if !self.has_both() || (!show_overlay && !show_loupe) {
+            return None;
+        }
+        let t = self.theme();
+        let loc = self.loc();
+        let fade = self.settings.match_fade;
+        let fade_ratio = (fade as f32 / 100.0).clamp(0.0, 1.0);
+        let fade_tip: SharedString = loc.fade_tip().into();
+        let slider_bounds = Rc::clone(&self.fade_slider_bounds);
+
+        let loupe_items: [(LoupeMode, &'static str, &'static str); 3] = [
+            (LoupeMode::Overlay, "loupe-src-overlay", loc.loupe_mode_overlay()),
+            (LoupeMode::ImageB, "loupe-src-b", loc.loupe_mode_b()),
+            (LoupeMode::ImageA, "loupe-src-a", loc.loupe_mode_a()),
+        ];
+
+        Some(
+            div()
+                .w_full()
+                .h(px(30.0))
+                .px(px(10.0))
+                .bg(t.bg_toolbar)
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                // Left: Match Fade slider (0%..100%) when in RedBlue overlay mode
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .when(show_overlay, |el| {
+                            el.child(
+                                div()
+                                    .id("lbl-fade")
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .tooltip(move |_, cx| {
+                                        SimpleTooltip::build(fade_tip.clone(), t, cx)
+                                    })
+                                    .child(loc.fade_label()),
+                            )
+                            .child(
+                                div()
+                                    .id("fade-slider-track")
+                                    .relative()
+                                    .w(px(110.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            this.is_dragging_fade = true;
+                                            this.update_fade_from_mouse_x(ev.position.x, false, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                slider_bounds.set(Some(bounds));
+                                            },
+                                            move |bounds, (), window, _| {
+                                                let bx = f32::from(bounds.origin.x);
+                                                let by = f32::from(bounds.origin.y);
+                                                let bw = f32::from(bounds.size.width).max(1.0);
+                                                let mid_y = by + f32::from(bounds.size.height) * 0.5;
+                                                let track_h = 5.0;
+                                                let fill_w = (bw * fade_ratio).clamp(0.0, bw);
+                                                window.paint_quad(quad(
+                                                    Bounds::new(
+                                                        point(px(bx), px(mid_y - track_h * 0.5)),
+                                                        size(px(bw), px(track_h)),
+                                                    ),
+                                                    px(2.5),
+                                                    t.bg_control,
+                                                    px(1.0),
+                                                    t.border_strong,
+                                                    BorderStyle::Solid,
+                                                ));
+                                                if fill_w > 1.0 {
+                                                    window.paint_quad(quad(
+                                                        Bounds::new(
+                                                            point(px(bx), px(mid_y - track_h * 0.5)),
+                                                            size(px(fill_w), px(track_h)),
+                                                        ),
+                                                        px(2.5),
+                                                        t.accent,
+                                                        px(0.0),
+                                                        rgba(0x00000000),
+                                                        BorderStyle::Solid,
+                                                    ));
+                                                }
+                                                let thumb_x = (bx + fill_w).clamp(bx + 5.0, bx + bw - 5.0);
+                                                window.paint_quad(quad(
+                                                    Bounds::new(
+                                                        point(px(thumb_x - 6.0), px(mid_y - 6.0)),
+                                                        size(px(12.0), px(12.0)),
+                                                    ),
+                                                    px(6.0),
+                                                    rgb(0xf8fafc),
+                                                    px(2.0),
+                                                    t.accent,
+                                                    BorderStyle::Solid,
+                                                ));
+                                            },
+                                        )
+                                        .w_full()
+                                        .h_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(32.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(format!("{fade}%")),
+                            )
+                            .child(
+                                mini_btn("btn-fade-0", "0%", fade == 0, t).on_click(cx.listener(
+                                    |this, _, _, cx| this.set_match_fade(0, true, cx),
+                                )),
+                            )
+                            .child(
+                                mini_btn("btn-fade-100", "100%", fade == 100, t).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_match_fade(100, true, cx);
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+                // Center: 3 Color Palette Presets (Red/Cyan, Magenta/Cyan, Orange/Blue)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .when(show_overlay, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(loc.palette_label()),
+                            )
+                            .children(OverlayPalette::ALL.into_iter().map(|pal| {
+                                let active = self.settings.overlay_palette == pal;
+                                let (hex_a, hex_b) = pal.swatch_hex();
+                                let id = match pal {
+                                    OverlayPalette::RedCyan => "btn-pal-red-cyan",
+                                    OverlayPalette::MagentaCyan => "btn-pal-magenta-cyan",
+                                    OverlayPalette::OrangeBlue => "btn-pal-orange-blue",
+                                };
+                                div()
+                                    .id(id)
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(if active { t.accent } else { t.bg_control })
+                                    .border_1()
+                                    .border_color(if active { t.accent } else { t.border })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .when(!active, |btn| {
+                                        btn.hover(move |s| {
+                                            s.bg(t.bg_control_hover).border_color(t.accent)
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_overlay_palette(pal, cx);
+                                    }))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(hex_a)))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(rgb(hex_b)))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                t.accent_text
+                                            } else {
+                                                t.text_primary
+                                            })
+                                            .child(loc.palette_name(pal)),
+                                    )
+                            }))
+                        }),
+                )
+                // Right: Loupe source selector (Overlay / Peek B / Peek A)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .flex_shrink_0()
+                        .when(show_loupe, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent)
+                                    .child(format!("{}:", loc.loupe_label())),
+                            )
+                            .children(loupe_items.into_iter().map(
+                                |(lm, id, lbl)| {
+                                    let active = self.settings.loupe_mode == lm;
+                                    mini_btn(id, lbl, active, t).on_click(cx.listener(
+                                        move |this, _, _, cx| this.set_loupe_mode(lm, cx),
+                                    ))
+                                },
+                            ))
+                        }),
+                ),
+        )
+    }
+
+    fn render_checklist_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.has_both() || !self.settings.show_checklist {
+            return None;
+        }
+        let t = self.theme();
+        let loc = self.loc();
+        let regions = self
+            .analysis
+            .as_ref()
+            .map(|a| a.regions.clone())
+            .unwrap_or_default();
+        let (done, total) = self.checklist.progress();
+        let pct = if total == 0 {
+            1.0
+        } else {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        };
+        let check_tip: SharedString = loc.checklist_checked_tip().into();
+
+        Some(
+            div()
+                .id("diff-checklist-panel")
+                .w(px(248.0))
+                .h_full()
+                .flex_shrink_0()
+                .bg(t.bg_toolbar)
+                .border_l_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                // Header
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child(loc.checklist_title()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(9.0))
+                                                .bg(t.bg_control)
+                                                .border_1()
+                                                .border_color(if total > 0 && done == total {
+                                                    t.success
+                                                } else {
+                                                    t.border
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if total > 0 && done == total {
+                                                    t.success
+                                                } else {
+                                                    t.text_secondary
+                                                })
+                                                .child(format!("{done} / {total}")),
+                                        ),
+                                )
+                                .child(mini_btn("btn-checklist-close", "✕", false, t).on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_checklist(cx)),
+                                )),
+                        )
+                        // Thin progress bar
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(2.0))
+                                .bg(t.bg_control)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(pct))
+                                        .bg(if total > 0 && done == total {
+                                            t.success
+                                        } else {
+                                            t.accent
+                                        }),
+                                ),
+                        ),
+                )
+                // Scrollable items list
+                .child(
+                    div()
+                        .id("diff-checklist-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .p(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .when(regions.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(20.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_subbar)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .text_color(t.success)
+                                            .child("✓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.text_secondary)
+                                            .child(loc.checklist_empty()),
+                                    ),
+                            )
+                        })
+                        .children(regions.into_iter().enumerate().map(|(idx, r)| {
+                            let is_active = self.active_region == Some(idx);
+                            let is_checked = self.checklist.is_checked(idx);
+                            let thumb = self.region_thumbs.get(idx).cloned();
+                            let tip_clone = check_tip.clone();
+                            let bg_thumb = t.bg_canvas;
+
+                            div()
+                                .id(("diff-item", idx))
+                                .w_full()
+                                .p(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(if is_active {
+                                    t.bg_control_hover
+                                } else {
+                                    t.bg_card
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    t.accent
+                                } else if is_checked {
+                                    t.success
+                                } else {
+                                    t.border
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.border_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_region_index(idx, cx);
+                                }))
+                                // Cropped thumbnail preview
+                                .child(
+                                    div()
+                                        .w(px(58.0))
+                                        .h(px(40.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .bg(t.bg_canvas)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .overflow_hidden()
+                                        .child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, (), window, _| {
+                                                    window.paint_quad(fill(bounds, bg_thumb));
+                                                    if let Some((ref tex, tw, th)) = thumb {
+                                                        let bw = f32::from(bounds.size.width).max(1.0);
+                                                        let bh = f32::from(bounds.size.height).max(1.0);
+                                                        let scale = (bw / tw as f32).min(bh / th as f32);
+                                                        let dw = tw as f32 * scale;
+                                                        let dh = th as f32 * scale;
+                                                        let dx = f32::from(bounds.origin.x) + (bw - dw) * 0.5;
+                                                        let dy = f32::from(bounds.origin.y) + (bh - dh) * 0.5;
+                                                        let dest = Bounds::new(
+                                                            point(px(dx), px(dy)),
+                                                            size(px(dw), px(dh)),
+                                                        );
+                                                        let _ = window.paint_image(
+                                                            bounds,
+                                                            dest,
+                                                            Corners::default(),
+                                                            Arc::clone(tex),
+                                                            0,
+                                                            false,
+                                                        );
+                                                    }
+                                                },
+                                            )
+                                            .w_full()
+                                            .h_full(),
+                                        ),
+                                )
+                                // Region metadata (#idx, size, pixel count)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(if is_checked {
+                                                            t.text_muted
+                                                        } else {
+                                                            t.text_primary
+                                                        })
+                                                        .child(format!("#{}", idx + 1)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_secondary)
+                                                        .child(format!("{}×{}", r.w, r.h)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .child(format!(
+                                                    "{} px  ({},{})",
+                                                    r.diff_pixels, r.x, r.y
+                                                )),
+                                        ),
+                                )
+                                // Checked toggle button (stops propagation so row jump isn't triggered)
+                                .child(
+                                    div()
+                                        .id(("diff-check", idx))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(5.0))
+                                        .bg(if is_checked {
+                                            t.success
+                                        } else {
+                                            t.bg_control
+                                        })
+                                        .border_1()
+                                        .border_color(if is_checked {
+                                            t.success
+                                        } else {
+                                            t.border_strong
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(move |_, cx| {
+                                            SimpleTooltip::build(tip_clone.clone(), t, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_region_checked(idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if is_checked {
+                                                    rgb(0xffffff).into()
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child("✓"),
+                                        ),
+                                )
+                        })),
+                ),
+        )
+    }
+
+    fn render_minimap_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.has_both() {
+            return None;
+        }
+        let t = self.theme();
+        let loc = self.loc();
+
+        if !self.settings.show_minimap {
+            return Some(
+                div()
+                    .id("minimap-collapsed-pill")
+                    .absolute()
+                    .bottom(px(10.0))
+                    .right(px(10.0))
+                    .occlude()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x0f172ae0))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.border_color(t.accent))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_minimap(cx)))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xf8fafc))
+                            .child(format!("▸ {}", loc.minimap_title())),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let csize = self.canvas_size();
+        let cw = csize.0.max(1) as f32;
+        let ch = csize.1.max(1) as f32;
+        let max_w = 176.0f32;
+        let max_h = 116.0f32;
+        let aspect = cw / ch;
+        let (map_w, map_h) = if aspect >= max_w / max_h {
+            (max_w, (max_w / aspect).clamp(36.0, max_h))
+        } else {
+            ((max_h * aspect).clamp(48.0, max_w), max_h)
+        };
+
+        let tex = self.render_minimap.clone().or_else(|| self.render_a.clone());
+        let regions = self
+            .analysis
+            .as_ref()
+            .map(|a| a.regions.clone())
+            .unwrap_or_default();
+        let checked_flags: Vec<bool> = (0..regions.len())
+            .map(|i| self.checklist.is_checked(i))
+            .collect();
+        let active_region = self.active_region;
+        let vis = self.canvas.visible_image_rect(csize, self.mode);
+        let mm_bounds = Rc::clone(&self.minimap_bounds);
+        let accent = t.accent;
+        let bg_canvas = t.bg_canvas;
+
+        Some(
+            div()
+                .id("minimap-card")
+                .absolute()
+                .bottom(px(10.0))
+                .right(px(10.0))
+                .occlude()
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(rgba(0x0f172ae6))
+                .border_1()
+                .border_color(t.border_strong)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                // Header strip
+                .child(
+                    div()
+                        .w(px(map_w))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xe2e8f0))
+                                .child(loc.minimap_title()),
+                        )
+                        .child(
+                            div()
+                                .id("btn-minimap-collapse")
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(|s| s.bg(rgba(0x334155cc)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_minimap(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child("−"),
+                                ),
+                        ),
+                )
+                // Interactive minimap canvas
+                .child(
+                    div()
+                        .id("minimap-surface")
+                        .w(px(map_w))
+                        .h(px(map_h))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba(0x475569aa))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.is_dragging_minimap = true;
+                                this.navigate_minimap_from_mouse(ev.position, true, cx);
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    mm_bounds.set(Some(bounds));
+                                },
+                                move |bounds, (), window, _| {
+                                    window.with_content_mask(
+                                        Some(ContentMask { bounds }),
+                                        |window| {
+                                            window.paint_quad(fill(bounds, bg_canvas));
+                                            if let Some(ref img) = tex {
+                                                let _ = window.paint_image(
+                                                    bounds,
+                                                    bounds,
+                                                    Corners::default(),
+                                                    Arc::clone(img),
+                                                    0,
+                                                    false,
+                                                );
+                                            }
+                                            let ox = f32::from(bounds.origin.x);
+                                            let oy = f32::from(bounds.origin.y);
+                                            let bw = f32::from(bounds.size.width).max(1.0);
+                                            let bh = f32::from(bounds.size.height).max(1.0);
+                                            let sx = bw / cw;
+                                            let sy = bh / ch;
+
+                                            // Red diff markers (translucent fill + crisp border so minimap image stays visible)
+                                            for (idx, r) in regions.iter().enumerate() {
+                                                let rx = ox + r.x as f32 * sx;
+                                                let ry = oy + r.y as f32 * sy;
+                                                let rw = (r.w as f32 * sx).max(4.0);
+                                                let rh = (r.h as f32 * sy).max(4.0);
+                                                let is_act = active_region == Some(idx);
+                                                let is_chk =
+                                                    checked_flags.get(idx).copied().unwrap_or(false);
+                                                let (fill_col, border_col) = if is_act {
+                                                    (rgba(0xfacc1555), rgb(0xfacc15))
+                                                } else if is_chk {
+                                                    (rgba(0x10b98133), rgb(0x10b981))
+                                                } else {
+                                                    (rgba(0xef444444), rgb(0xef4444))
+                                                };
+                                                window.paint_quad(quad(
+                                                    Bounds::new(
+                                                        point(px(rx), px(ry)),
+                                                        size(px(rw), px(rh)),
+                                                    ),
+                                                    px(1.5),
+                                                    fill_col,
+                                                    px(1.5),
+                                                    border_col,
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+
+                                            // Current visible viewport rectangle
+                                            let vx = ox + vis.0 * sx;
+                                            let vy = oy + vis.1 * sy;
+                                            let vw = ((vis.2 - vis.0) * sx).clamp(6.0, bw);
+                                            let vh = ((vis.3 - vis.1) * sy).clamp(6.0, bh);
+                                            window.paint_quad(quad(
+                                                Bounds::new(
+                                                    point(px(vx), px(vy)),
+                                                    size(px(vw), px(vh)),
+                                                ),
+                                                px(1.5),
+                                                rgba(0x06b6d424),
+                                                px(1.5),
+                                                accent,
+                                                BorderStyle::Solid,
+                                            ));
+                                        },
+                                    );
+                                },
+                            )
+                            .w_full()
+                            .h_full(),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_pdf_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1930,6 +3237,12 @@ impl KasaneDiffView {
                             .text_size(px(12.5))
                             .text_color(t.text_muted)
                             .child(loc.drop_subtitle()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.accent)
+                            .child(loc.drop_paste_hint()),
                     ),
             )
             .child(
@@ -1942,7 +3255,7 @@ impl KasaneDiffView {
                         div()
                             .id("drop-card-a")
                             .w(px(300.0))
-                            .h(px(180.0))
+                            .h(px(196.0))
                             .rounded(px(12.0))
                             .bg(t.bg_card)
                             .border_2()
@@ -1951,7 +3264,7 @@ impl KasaneDiffView {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .px(px(16.0))
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.bg_control_hover))
@@ -1986,13 +3299,23 @@ impl KasaneDiffView {
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
                                     .child(loc.slot_a_hint()),
+                            )
+                            .child(
+                                mini_btn("drop-paste-a", loc.paste_btn(), false, t)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.paste_from_clipboard(Some(SlotId::A), cx);
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .id("drop-card-b")
                             .w(px(300.0))
-                            .h(px(180.0))
+                            .h(px(196.0))
                             .rounded(px(12.0))
                             .bg(t.bg_card)
                             .border_2()
@@ -2001,7 +3324,7 @@ impl KasaneDiffView {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .px(px(16.0))
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.bg_control_hover))
@@ -2036,6 +3359,16 @@ impl KasaneDiffView {
                                     .text_size(px(11.5))
                                     .text_color(t.text_muted)
                                     .child(loc.slot_b_hint()),
+                            )
+                            .child(
+                                mini_btn("drop-paste-b", loc.paste_btn(), false, t)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.paste_from_clipboard(Some(SlotId::B), cx);
+                                    })),
                             ),
                     ),
             )
@@ -2383,10 +3716,7 @@ impl Render for KasaneDiffView {
 
         let mode_badge: SharedString = match self.mode {
             DiffMode::RedBlue => loc
-                .pick(
-                    "赤青オーバーレイ（シアン＝Aのみ / レッド＝Bのみ）",
-                    "Red/Blue Overlay (Cyan = A only / Red = B only)",
-                )
+                .overlay_mode_badge(self.settings.overlay_palette, self.settings.match_fade)
                 .into(),
             DiffMode::Heatmap => {
                 let pct = self.analysis.as_ref().map(|a| a.diff_percent).unwrap_or(0.0);
@@ -2398,6 +3728,12 @@ impl Render for KasaneDiffView {
                 .into()
             }
             _ => "".into(),
+        };
+
+        let loupe_badge: SharedString = match self.settings.loupe_mode {
+            LoupeMode::Overlay => loc.loupe_mode_overlay().into(),
+            LoupeMode::ImageB => loc.loupe_mode_b().into(),
+            LoupeMode::ImageA => loc.loupe_mode_a().into(),
         };
 
         let label_a: SharedString = self
@@ -2448,6 +3784,10 @@ impl Render for KasaneDiffView {
             show_boxes: self.settings.show_boxes,
             active_region: self.active_region,
             hover_img_pos: self.canvas.hover_img_pos,
+            hover_screen_pos: self.canvas.hover_screen_pos,
+            loupe_active: self.loupe_active(),
+            loupe_mode: self.settings.loupe_mode,
+            loupe_badge,
             is_dragging_divider: self.canvas.drag_kind == CompareDragKind::Divider,
             canvas_bg: t.bg_canvas,
             accent: t.accent,
@@ -2458,7 +3798,8 @@ impl Render for KasaneDiffView {
             computing_text,
         };
 
-        let bounds_slot = std::rc::Rc::clone(&self.canvas.last_bounds);
+        let bounds_slot = Rc::clone(&self.canvas.last_bounds);
+        let toast_left = self.has_both();
 
         div()
             .id("kasanediff-root")
@@ -2474,6 +3815,11 @@ impl Render for KasaneDiffView {
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_root_right_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(Self::on_root_right_mouse_up),
+            )
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
                 if !this.is_drag_over {
                     this.is_drag_over = true;
@@ -2496,9 +3842,11 @@ impl Render for KasaneDiffView {
             .child(self.render_toolbar(cx))
             // Row 2: Inspection controls bar
             .child(self.render_inspection_bar(cx))
-            // Optional Row 3: Contextual PDF controls bar
+            // Optional Row 3: Overlay Fade / Color Palette / Loupe source bar
+            .children(self.render_overlay_bar(cx))
+            // Optional Row 4: Contextual PDF controls bar
             .children(self.render_pdf_bar(cx))
-            // Main workspace
+            // Main workspace (Canvas + Minimap on left, collapsible Diff Checklist on right)
             .child(
                 div()
                     .relative()
@@ -2509,31 +3857,45 @@ impl Render for KasaneDiffView {
                     .overflow_hidden()
                     .when(!self.has_any(), |el| el.child(self.render_empty_workspace(cx)))
                     .when(self.has_any(), |el| {
-                        el.child(render_compare_canvas(
-                            paint_input,
-                            bounds_slot,
-                            Self::on_canvas_mouse_down,
-                            Self::on_canvas_wheel,
-                            cx,
-                        ))
-                    })
-                    .when_some(self.toast.clone(), |el, (msg, is_err)| {
                         el.child(
                             div()
-                                .absolute()
-                                .bottom(px(12.0))
-                                .right(px(12.0))
-                                .max_w(px(460.0))
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .bg(if is_err { rgb(0x7f1d1d) } else { rgb(0x0f172a) })
-                                .border_1()
-                                .border_color(if is_err { t.danger } else { t.accent })
-                                .text_size(px(11.5))
-                                .text_color(rgb(0xf8fafc))
-                                .child(msg),
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .overflow_hidden()
+                                .child(render_compare_canvas(
+                                    paint_input,
+                                    bounds_slot,
+                                    Self::on_canvas_mouse_down,
+                                    Self::on_canvas_right_down,
+                                    Self::on_canvas_wheel,
+                                    cx,
+                                ))
+                                .children(self.render_minimap_overlay(cx)),
                         )
+                        .children(self.render_checklist_panel(cx))
+                    })
+                    .when_some(self.toast.clone(), |el, (msg, is_err)| {
+                        let base = div()
+                            .absolute()
+                            .bottom(px(12.0))
+                            .max_w(px(460.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(if is_err { rgb(0x7f1d1d) } else { rgb(0x0f172a) })
+                            .border_1()
+                            .border_color(if is_err { t.danger } else { t.accent })
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xf8fafc))
+                            .child(msg);
+                        el.child(if toast_left {
+                            base.left(px(12.0))
+                        } else {
+                            base.right(px(12.0))
+                        })
                     }),
             )
             // Bottom status bar
