@@ -1,9 +1,13 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod diff_engine;
+mod folder_diff;
+mod html_report;
 mod i18n;
 mod loader;
 mod pdf_runtime;
+mod sample_pair;
+mod sendto;
 mod settings;
 mod ui;
 mod updater;
@@ -21,7 +25,7 @@ use crate::settings::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     StoredWindowBounds, load_settings, resolve_window_bounds,
 };
-use crate::ui::app_view::KasaneDiffView;
+use crate::ui::app_view::{self, KasaneDiffView};
 
 fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
     let (b, maximized) = match window.window_bounds() {
@@ -40,16 +44,21 @@ fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 fn main() {
     updater::cleanup_old_binary();
 
+    // Accept both files and folders from CLI / Explorer "Send to"
     let cli_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() || p.is_dir())
         .collect();
 
     let initial_settings = load_settings();
     let initial_title = Texts::new(initial_settings.language).window_title().to_string();
 
     application().run(move |cx: &mut App| {
+        ui::text_input::register_key_bindings(cx);
+        ui::command_palette::register_key_bindings(cx);
+        app_view::register_key_bindings(cx);
+
         let displays: Vec<(f32, f32, f32, f32)> = cx
             .displays()
             .into_iter()

@@ -157,7 +157,8 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings::default();
     };
-    serde_json::from_str::<AppSettings>(&raw)
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    serde_json::from_str::<AppSettings>(trimmed)
         .unwrap_or_default()
         .sanitized()
 }

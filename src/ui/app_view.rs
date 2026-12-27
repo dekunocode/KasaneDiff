@@ -2,13 +2,14 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, ExternalPaths,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Window, canvas,
-    div, fill, point, prelude::*, px, quad, rgb, rgba, size,
+    FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Subscription,
+    Window, actions, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
 };
 
 use crate::diff_engine::{
@@ -16,17 +17,32 @@ use crate::diff_engine::{
     build_minimap_render_image, build_region_thumbnails, compute_diff, render_export_image,
     rgba_to_render_image, step_region_index,
 };
+use crate::folder_diff::{
+    self, FolderCompareSession, FolderPairEntry, FolderPairStatus, PairEvalUpdate,
+};
+use crate::html_report::{
+    FOLDER_REPORT_MAX_IMG_WIDTH, FolderReportData, FolderReportEntryData, SinglePairReportData,
+    current_timestamp_string, encode_png_data_uri, generate_folder_report_html,
+    generate_single_pair_html,
+};
 use crate::i18n::Texts;
 use crate::loader::{
     LoadedDoc, PasteAction, SlotId, is_supported_path, load_document, next_paste_action,
 };
 use crate::pdf_runtime::PdfPageSync;
+use crate::sample_pair;
+use crate::sendto;
 use crate::settings::{
     AppSettings, LoupeMode, OverlayPalette, StoredWindowBounds, ThemeMode, save_settings,
+};
+use crate::ui::command_palette::{
+    CommandPaletteState, PaletteItem, PaletteLabels, PaletteSelectNext, PaletteSelectPrev,
+    filter_items, keycap, render_command_palette,
 };
 use crate::ui::compare_canvas::{
     CompareCanvasState, CompareDragKind, ComparePaintInput, render_compare_canvas,
 };
+use crate::ui::text_input::TextInputEvent;
 use crate::ui::theme::{SimpleTooltip, Theme};
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress, VerifiedUpdate,
@@ -35,6 +51,47 @@ use crate::win32::{
     ClipboardPayload, HwndHandle, copy_rgba_to_clipboard_cf_dib, extract_hwnd,
     read_clipboard_payload,
 };
+
+actions!(kasanediff_app, [ToggleCommandPalette]);
+
+pub fn register_key_bindings(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("ctrl-k", ToggleCommandPalette, None)]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    OpenA,
+    OpenB,
+    TrySample,
+    OpenFolderCompare,
+    ExportHtmlReport,
+    SavePng,
+    CopyDiff,
+    PasteClipboard,
+    AutoAlign,
+    SwapAB,
+    ModeRedBlue,
+    ModeSwipe,
+    ModeSideBySide,
+    ModeBlink,
+    ModeHeatmap,
+    ToggleLoupe,
+    ToggleChecklist,
+    ToggleMinimap,
+    ToggleBoxes,
+    ToggleTheme,
+    ToggleLanguage,
+    ToggleSendTo,
+    CheckUpdates,
+    ClearWorkspace,
+}
+
+enum FolderScanMsg {
+    Paired(Vec<FolderPairEntry>),
+    Updated(PairEvalUpdate),
+    Done,
+    Failed(String),
+}
 
 #[derive(Debug, Clone)]
 enum UpdateUiState {
@@ -117,6 +174,19 @@ pub struct KasaneDiffView {
     update_available: Option<UpdateInfo>,
     update_modal_open: bool,
     update_state: UpdateUiState,
+
+    // v0.3.0: Command Palette, SendTo, Folder Batch Compare, HTML Export
+    palette: CommandPaletteState,
+    _palette_sub: Subscription,
+    sendto_registered: bool,
+    folder_session: Option<FolderCompareSession>,
+    folder_panel_open: bool,
+    folder_modal_open: bool,
+    folder_pick_a: Option<PathBuf>,
+    folder_pick_b: Option<PathBuf>,
+    folder_scan_gen: u64,
+    folder_scan_cancel: Arc<AtomicBool>,
+    is_exporting_html: bool,
 }
 
 impl KasaneDiffView {
@@ -129,6 +199,26 @@ impl KasaneDiffView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let main_hwnd = extract_hwnd(window);
+        let initial_theme = Theme::from_mode(settings.theme);
+        let initial_placeholder = Texts::new(settings.language).palette_placeholder();
+        let palette = CommandPaletteState::new(initial_placeholder, initial_theme, cx);
+        let palette_sub = cx.subscribe_in(
+            &palette.input,
+            window,
+            |view, _input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => {
+                    view.palette.selected_index = 0;
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    view.execute_selected_palette_item(window, cx);
+                }
+                TextInputEvent::Escape => {
+                    view.close_command_palette(window, cx);
+                }
+            },
+        );
+        let sendto_registered = sendto::is_registered();
 
         let mut view = Self {
             focus_handle,
@@ -174,15 +264,22 @@ impl KasaneDiffView {
             update_available: None,
             update_modal_open: false,
             update_state: UpdateUiState::Idle,
+            palette,
+            _palette_sub: palette_sub,
+            sendto_registered,
+            folder_session: None,
+            folder_panel_open: false,
+            folder_modal_open: false,
+            folder_pick_a: None,
+            folder_pick_b: None,
+            folder_scan_gen: 0,
+            folder_scan_cancel: Arc::new(AtomicBool::new(false)),
+            is_exporting_html: false,
         };
 
-        // Load CLI paths if provided (kasanediff.exe a [b])
-        let supported: Vec<PathBuf> = cli_paths
-            .into_iter()
-            .filter(|p| p.is_file() && is_supported_path(p))
-            .collect();
-        if !supported.is_empty() {
-            view.load_paths_auto(supported, None, cx);
+        // Load CLI / SendTo paths (supports 2 folders, 1 folder, 2 files, or 1 file)
+        if !cli_paths.is_empty() {
+            view.load_paths_auto(cli_paths, None, cx);
         }
 
         // Background 24h auto update check
@@ -220,11 +317,22 @@ impl KasaneDiffView {
     }
 
     fn is_modal_blocking(&self) -> bool {
-        self.is_dialog_open || self.update_modal_open
+        self.is_dialog_open
+            || self.update_modal_open
+            || self.folder_modal_open
+            || self.palette.open
     }
 
     fn is_busy(&self) -> bool {
-        self.is_loading_a || self.is_loading_b || self.is_diffing || self.is_aligning
+        self.is_loading_a
+            || self.is_loading_b
+            || self.is_diffing
+            || self.is_aligning
+            || self.is_exporting_html
+    }
+
+    fn can_export_html(&self) -> bool {
+        self.has_both() || self.folder_session.is_some()
     }
 
     fn loupe_active(&self) -> bool {
@@ -319,10 +427,33 @@ impl KasaneDiffView {
         drop_is_right_half: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+        if dirs.len() >= 2 {
+            self.start_folder_compare(dirs[0].clone(), dirs[1].clone(), cx);
+            return;
+        }
+
         let valid: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| p.is_file() && is_supported_path(p))
             .collect();
+
+        if valid.is_empty() && dirs.len() == 1 {
+            let dir = dirs.into_iter().next().unwrap();
+            if self.folder_modal_open && self.folder_pick_a.is_some() && self.folder_pick_b.is_none()
+            {
+                let dir_a = self.folder_pick_a.clone().unwrap();
+                self.folder_pick_b = Some(dir.clone());
+                self.start_folder_compare(dir_a, dir, cx);
+            } else {
+                self.folder_pick_a = Some(dir);
+                self.folder_modal_open = true;
+                let msg = self.loc().folder_drop_only_one_hint().to_string();
+                self.show_toast(msg, false, cx);
+            }
+            return;
+        }
+
         if valid.is_empty() {
             let msg = self.loc().pick(
                 "非対応のファイル形式です（PNG / JPEG / WebP / BMP / TIFF / PDF に対応）",
@@ -1212,13 +1343,949 @@ impl KasaneDiffView {
     }
 
     // =========================================================================
+    // v0.3.0: HTML Diff Report Export (Single Pair & Folder Batch)
+    // =========================================================================
+    fn export_html_report_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || !self.can_export_html() || self.is_exporting_html {
+            return;
+        }
+        if self.folder_session.as_ref().is_some_and(|s| s.scanning) {
+            let msg = self.loc().pick(
+                "フォルダのスキャン完了後に HTML レポートを書き出してください",
+                "Please wait for folder scanning to finish before exporting HTML report",
+            );
+            self.show_toast(msg, false, cx);
+            return;
+        }
+        let loc = self.loc();
+        let lang = loc.lang;
+        let default_name = if self.folder_session.is_some() {
+            "kasanediff_folder_report.html"
+        } else {
+            "kasanediff_diff_report.html"
+        };
+
+        // Snapshot data before opening the async save dialog
+        let folder_snapshot = self.folder_session.clone();
+        let single_snapshot = if folder_snapshot.is_none() {
+            let (Some(doc_a), Some(doc_b), Some(analysis), Some(diff_img)) = (
+                self.doc_a.clone(),
+                self.doc_b.clone(),
+                self.analysis.clone(),
+                self.build_current_export(),
+            ) else {
+                return;
+            };
+            let checked_flags: Vec<bool> = (0..analysis.regions.len())
+                .map(|i| self.checklist.is_checked(i))
+                .collect();
+            Some(SinglePairReportData {
+                lang,
+                generated_at: current_timestamp_string(),
+                name_a: doc_a.display_name.clone(),
+                path_a: doc_a.path.display().to_string(),
+                dims_a: doc_a.dimensions(),
+                name_b: doc_b.display_name.clone(),
+                path_b: doc_b.path.display().to_string(),
+                dims_b: doc_b.dimensions(),
+                mode: self.mode,
+                threshold: self.settings.diff_threshold,
+                offset_b: self.offset_b,
+                diff_percent: analysis.diff_percent,
+                diff_pixels: analysis.diff_pixels,
+                regions: analysis.regions.clone(),
+                checked_flags,
+                diff_image: diff_img,
+            })
+        } else {
+            None
+        };
+
+        let threshold = self.settings.diff_threshold;
+        let pdf_dpi = self.settings.pdf_dpi;
+        let overlay_style = OverlayStyle {
+            match_fade: self.settings.match_fade,
+            palette: self.settings.overlay_palette,
+        };
+        let show_boxes = self.settings.show_boxes;
+
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(loc.dialog_save_html_title())
+            .set_file_name(default_name)
+            .add_filter("HTML Report", &["html", "htm"]);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let target = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let Some(path) = target else {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_dialog_open = false;
+                    cx.notify();
+                });
+                return;
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                view.is_exporting_html = true;
+                let msg = view.loc().toast_html_exporting().to_string();
+                view.show_toast(msg, false, cx);
+            });
+
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let res = (|| -> Result<PathBuf, String> {
+                    let html = if let Some(session) = folder_snapshot {
+                        let mut report_entries = Vec::with_capacity(session.entries.len());
+                        for e in &session.entries {
+                            let diff_image_data_uri = if e.status == FolderPairStatus::Different
+                                && let (Some(pa), Some(pb)) = (&e.path_a, &e.path_b)
+                                && let (Ok(da), Ok(db)) = (
+                                    load_document(pa, 0, pdf_dpi),
+                                    load_document(pb, 0, pdf_dpi),
+                                )
+                            {
+                                let an = compute_diff(
+                                    &da.rgba,
+                                    &db.rgba,
+                                    0,
+                                    0,
+                                    threshold,
+                                    overlay_style,
+                                );
+                                let rendered = render_export_image(
+                                    &da.rgba,
+                                    &db.rgba,
+                                    &an,
+                                    DiffMode::RedBlue,
+                                    0,
+                                    0,
+                                    0.5,
+                                    false,
+                                    show_boxes,
+                                    None,
+                                );
+                                encode_png_data_uri(&rendered, FOLDER_REPORT_MAX_IMG_WIDTH).ok()
+                            } else {
+                                None
+                            };
+                            report_entries.push(FolderReportEntryData {
+                                rel_path: e.rel_path.clone(),
+                                status: e.status,
+                                diff_percent: e.diff_percent,
+                                diff_regions: e.diff_regions,
+                                diff_pixels: e.diff_pixels,
+                                reviewed: e.reviewed,
+                                error_msg: e.error_msg.clone(),
+                                diff_image_data_uri,
+                            });
+                        }
+                        generate_folder_report_html(&FolderReportData {
+                            lang,
+                            generated_at: current_timestamp_string(),
+                            dir_a: session.dir_a.display().to_string(),
+                            dir_b: session.dir_b.display().to_string(),
+                            threshold,
+                            entries: report_entries,
+                        })?
+                    } else if let Some(single) = single_snapshot {
+                        generate_single_pair_html(&single)?
+                    } else {
+                        return Err("Nothing to export.".to_string());
+                    };
+                    std::fs::write(&path, html.as_bytes())
+                        .map_err(|e| format!("Failed to write HTML report: {e}"))?;
+                    Ok(path)
+                })();
+                let _ = tx.send_blocking(res);
+            });
+
+            let Ok(res) = rx.recv().await else {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_exporting_html = false;
+                    cx.notify();
+                });
+                return;
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_exporting_html = false;
+                match res {
+                    Ok(saved_path) => {
+                        let name = saved_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("kasanediff_report.html");
+                        let msg = format!("{}{name}", view.loc().toast_html_saved_prefix());
+                        view.show_toast(msg, false, cx);
+                    }
+                    Err(err) => view.show_toast(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // v0.3.0: Sample Drawings, SendTo, Clear Workspace
+    // =========================================================================
+    fn load_sample_pair(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.folder_session = None;
+        self.folder_panel_open = false;
+        self.folder_scan_cancel.store(true, Ordering::Relaxed);
+        self.mode = DiffMode::RedBlue;
+        if !self.settings.show_checklist {
+            self.settings.show_checklist = true;
+            save_settings(&self.settings);
+        }
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = sample_pair::generate_sample_pair();
+            let _ = tx.send_blocking(res);
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| match res {
+                Ok((path_a, path_b)) => {
+                    view.pdf_sync.reset();
+                    view.offset_b = (0, 0);
+                    view.active_region = None;
+                    view.load_pair(path_a, path_b, cx);
+                    let msg = view.loc().toast_sample_loaded().to_string();
+                    view.show_toast(msg, false, cx);
+                }
+                Err(err) => view.show_toast(err, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_sendto(&mut self, cx: &mut Context<Self>) {
+        let currently = sendto::is_registered();
+        let res = if currently {
+            sendto::unregister().map(|_| false)
+        } else {
+            sendto::register().map(|_| true)
+        };
+        match res {
+            Ok(now_registered) => {
+                self.sendto_registered = now_registered;
+                let msg = if now_registered {
+                    self.loc().toast_sendto_registered().to_string()
+                } else {
+                    self.loc().toast_sendto_unregistered().to_string()
+                };
+                self.show_toast(msg, false, cx);
+            }
+            Err(err) => {
+                self.sendto_registered = sendto::is_registered();
+                self.show_toast(err, true, cx);
+            }
+        }
+    }
+
+    fn clear_workspace(&mut self, cx: &mut Context<Self>) {
+        self.cancel_in_flight_align();
+        self.folder_scan_cancel.store(true, Ordering::Relaxed);
+        self.load_gen_a = self.load_gen_a.wrapping_add(1);
+        self.load_gen_b = self.load_gen_b.wrapping_add(1);
+        self.diff_gen = self.diff_gen.wrapping_add(1);
+        self.is_loading_a = false;
+        self.is_loading_b = false;
+        self.is_diffing = false;
+        self.doc_a = None;
+        self.doc_b = None;
+        self.render_a = None;
+        self.render_b = None;
+        self.analysis = None;
+        self.render_red_blue = None;
+        self.render_heatmap = None;
+        self.render_minimap = None;
+        self.region_thumbs.clear();
+        self.checklist.reset(0);
+        self.active_region = None;
+        self.offset_b = (0, 0);
+        self.loupe_enabled = false;
+        self.loupe_hold = false;
+        self.folder_session = None;
+        self.folder_panel_open = false;
+        self.canvas.reset_fit();
+        let msg = self.loc().toast_cleared().to_string();
+        self.show_toast(msg, false, cx);
+    }
+
+    // =========================================================================
+    // v0.3.0: Folder Batch Compare Mode
+    // =========================================================================
+    fn open_folder_modal(&mut self, cx: &mut Context<Self>) {
+        if self.is_dialog_open || self.update_modal_open {
+            return;
+        }
+        if let Some(ref s) = self.folder_session {
+            self.folder_pick_a = Some(s.dir_a.clone());
+            self.folder_pick_b = Some(s.dir_b.clone());
+        }
+        self.folder_modal_open = true;
+        cx.notify();
+    }
+
+    fn toggle_or_open_folder_compare(&mut self, cx: &mut Context<Self>) {
+        if self.folder_session.is_some() {
+            self.folder_panel_open = !self.folder_panel_open;
+            cx.notify();
+        } else {
+            self.open_folder_modal(cx);
+        }
+    }
+
+    fn pick_folder_dialog(&mut self, slot: SlotId, cx: &mut Context<Self>) {
+        if self.is_dialog_open {
+            return;
+        }
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let loc = self.loc();
+        let title = match slot {
+            SlotId::A => loc.folder_dialog_a(),
+            SlotId::B => loc.folder_dialog_b(),
+        };
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+        if let Some(hwnd) = self.main_hwnd.as_ref() {
+            dialog = dialog.set_parent(hwnd);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some(dir) = picked {
+                    match slot {
+                        SlotId::A => view.folder_pick_a = Some(dir),
+                        SlotId::B => view.folder_pick_b = Some(dir),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_folder_compare(&mut self, dir_a: PathBuf, dir_b: PathBuf, cx: &mut Context<Self>) {
+        self.folder_modal_open = false;
+        self.folder_pick_a = Some(dir_a.clone());
+        self.folder_pick_b = Some(dir_b.clone());
+        self.folder_panel_open = true;
+
+        self.folder_scan_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.folder_scan_cancel = Arc::clone(&cancel);
+        self.folder_scan_gen = self.folder_scan_gen.wrapping_add(1);
+        let expected_gen = self.folder_scan_gen;
+
+        let mut placeholder_session =
+            FolderCompareSession::new(dir_a.clone(), dir_b.clone(), Vec::new());
+        placeholder_session.scanning = true;
+        self.folder_session = Some(placeholder_session);
+
+        let threshold = self.settings.diff_threshold;
+        let pdf_dpi = self.settings.pdf_dpi;
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let entries = match folder_diff::pair_folders(&dir_a, &dir_b) {
+                Ok(e) => e,
+                Err(err) => {
+                    let _ = tx.send_blocking(FolderScanMsg::Failed(err));
+                    return;
+                }
+            };
+            let pairs: Vec<(usize, PathBuf, PathBuf)> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    if e.status == FolderPairStatus::Pending {
+                        Some((i, e.path_a.clone()?, e.path_b.clone()?))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if tx.send_blocking(FolderScanMsg::Paired(entries)).is_err() {
+                return;
+            }
+
+            for (idx, pa, pb) in pairs {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let upd = folder_diff::evaluate_pair_entry(idx, &pa, &pb, threshold, pdf_dpi);
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if tx.send_blocking(FolderScanMsg::Updated(upd)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send_blocking(FolderScanMsg::Done);
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                let stop = this
+                    .update(cx, |view, cx| {
+                        if view.folder_scan_gen != expected_gen {
+                            return true;
+                        }
+                        match msg {
+                            FolderScanMsg::Paired(entries) => {
+                                if let Some(ref mut session) = view.folder_session {
+                                    let total_to_scan = entries
+                                        .iter()
+                                        .filter(|e| e.status == FolderPairStatus::Pending)
+                                        .count();
+                                    session.entries = entries;
+                                    session.total_to_scan = total_to_scan;
+                                    session.scanned_count = 0;
+                                    session.scanning = total_to_scan > 0;
+                                }
+                                cx.notify();
+                                false
+                            }
+                            FolderScanMsg::Updated(upd) => {
+                                if let Some(ref mut session) = view.folder_session {
+                                    if let Some(entry) = session.entries.get_mut(upd.index) {
+                                        entry.status = upd.status;
+                                        entry.diff_percent = upd.diff_percent;
+                                        entry.diff_regions = upd.diff_regions;
+                                        entry.diff_pixels = upd.diff_pixels;
+                                        entry.error_msg = upd.error_msg;
+                                    }
+                                    session.scanned_count = session.scanned_count.saturating_add(1);
+                                }
+                                cx.notify();
+                                false
+                            }
+                            FolderScanMsg::Done => {
+                                let loc = view.loc();
+                                let auto_pick = if let Some(ref mut session) = view.folder_session {
+                                    session.scanning = false;
+                                    let counts = session.counts();
+                                    let msg = loc.folder_toast_done(counts.different, counts.total);
+                                    let pick = if session.selected_index.is_none() {
+                                        session.first_recommended_index()
+                                    } else {
+                                        None
+                                    };
+                                    Some((msg, pick))
+                                } else {
+                                    None
+                                };
+                                if let Some((toast_msg, pick)) = auto_pick {
+                                    view.show_toast(toast_msg, false, cx);
+                                    if let Some(idx) = pick {
+                                        view.select_folder_entry(idx, cx);
+                                    }
+                                }
+                                cx.notify();
+                                true
+                            }
+                            FolderScanMsg::Failed(err) => {
+                                if let Some(ref mut session) = view.folder_session {
+                                    session.scanning = false;
+                                }
+                                view.show_toast(err, true, cx);
+                                cx.notify();
+                                true
+                            }
+                        }
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn select_folder_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let (path_a, path_b) = {
+            let Some(ref mut session) = self.folder_session else {
+                return;
+            };
+            let Some(entry) = session.entries.get(idx) else {
+                return;
+            };
+            session.selected_index = Some(idx);
+            (entry.path_a.clone(), entry.path_b.clone())
+        };
+
+        self.pdf_sync.reset();
+        self.offset_b = (0, 0);
+        self.active_region = None;
+
+        match (path_a, path_b) {
+            (Some(pa), Some(pb)) => {
+                self.load_pair(pa, pb, cx);
+            }
+            (Some(pa), None) => {
+                self.load_gen_b = self.load_gen_b.wrapping_add(1);
+                self.is_loading_b = false;
+                self.doc_b = None;
+                self.render_b = None;
+                self.analysis = None;
+                self.render_red_blue = None;
+                self.render_heatmap = None;
+                self.render_minimap = None;
+                self.region_thumbs.clear();
+                self.checklist.reset(0);
+                self.load_single_slot(SlotId::A, pa, cx);
+            }
+            (None, Some(pb)) => {
+                self.load_gen_a = self.load_gen_a.wrapping_add(1);
+                self.is_loading_a = false;
+                self.doc_a = None;
+                self.render_a = None;
+                self.analysis = None;
+                self.render_red_blue = None;
+                self.render_heatmap = None;
+                self.render_minimap = None;
+                self.region_thumbs.clear();
+                self.checklist.reset(0);
+                self.load_single_slot(SlotId::B, pb, cx);
+            }
+            (None, None) => {}
+        }
+        cx.notify();
+    }
+
+    fn step_folder_pair(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = self
+            .folder_session
+            .as_ref()
+            .and_then(|s| s.step_filtered(delta));
+        if let Some(idx) = next {
+            self.select_folder_entry(idx, cx);
+        }
+    }
+
+    fn toggle_folder_entry_reviewed(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(ref mut session) = self.folder_session
+            && let Some(entry) = session.entries.get_mut(idx)
+        {
+            entry.reviewed = !entry.reviewed;
+            cx.notify();
+        }
+    }
+
+    fn toggle_folder_filter_diff_only(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut session) = self.folder_session {
+            session.filter_diff_only = !session.filter_diff_only;
+            cx.notify();
+        }
+    }
+
+    fn close_folder_session(&mut self, cx: &mut Context<Self>) {
+        self.folder_scan_cancel.store(true, Ordering::Relaxed);
+        self.folder_session = None;
+        self.folder_panel_open = false;
+        cx.notify();
+    }
+
+    // =========================================================================
+    // v0.3.0: Command Palette (Ctrl+K)
+    // =========================================================================
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dialog_open || self.update_modal_open || self.folder_modal_open {
+            return;
+        }
+        if self.palette.open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.sendto_registered = sendto::is_registered();
+            self.palette.open(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.palette.close(&self.focus_handle, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem<PaletteAction>> {
+        let loc = self.loc();
+        let is_ja = loc.lang.is_ja();
+        let has_both = self.has_both();
+        let can_html = self.can_export_html();
+        let has_any = self.has_any() || self.folder_session.is_some();
+
+        let (sendto_title, sendto_sub) = if self.sendto_registered {
+            (
+                loc.sendto_unregister_title().to_string(),
+                loc.sendto_unregister_sub().to_string(),
+            )
+        } else {
+            (
+                loc.sendto_register_title().to_string(),
+                loc.sendto_register_sub().to_string(),
+            )
+        };
+
+        vec![
+            PaletteItem {
+                action: PaletteAction::OpenA,
+                title: loc.open_a().to_string(),
+                subtitle: Some(loc.dialog_open_title_a().to_string()),
+                shortcut: Some("Ctrl+O"),
+                keywords: "open file base a image pdf 開く 比較元 ファイル".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenB,
+                title: loc.open_b().to_string(),
+                subtitle: Some(loc.dialog_open_title_b().to_string()),
+                shortcut: None,
+                keywords: "open file revised b image pdf 開く 比較先 ファイル".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::TrySample,
+                title: loc.try_sample_btn().to_string(),
+                subtitle: Some(loc.try_sample_tip().to_string()),
+                shortcut: None,
+                keywords: "sample demo try drawing blueprint サンプル 図面 試す デモ".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenFolderCompare,
+                title: loc.folder_modal_title().to_string(),
+                subtitle: Some(loc.folder_modal_desc().to_string()),
+                shortcut: Some("Ctrl+Shift+F"),
+                keywords: "folder batch directory compare フォルダ 一括 丸ごと 比較".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ExportHtmlReport,
+                title: loc.dialog_save_html_title().to_string(),
+                subtitle: Some(loc.export_html_tip().to_string()),
+                shortcut: Some("Ctrl+Shift+E"),
+                keywords: "html report pdf print export レポート 書き出し 印刷".into(),
+                enabled: can_html,
+            },
+            PaletteItem {
+                action: PaletteAction::SavePng,
+                title: loc.dialog_save_png_title().to_string(),
+                subtitle: Some(loc.export_png_tip().to_string()),
+                shortcut: Some("Ctrl+S"),
+                keywords: "png save export image 保存 書き出し".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::CopyDiff,
+                title: loc.copy_img_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("Ctrl+C"),
+                keywords: "copy clipboard image コピー クリップボード".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::PasteClipboard,
+                title: if is_ja {
+                    "クリップボードから貼り付け比較".into()
+                } else {
+                    "Paste Image from Clipboard".into()
+                },
+                subtitle: Some(loc.drop_paste_hint().to_string()),
+                shortcut: Some("Ctrl+V"),
+                keywords: "paste clipboard screenshot 貼り付け クリップボード".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::AutoAlign,
+                title: if is_ja {
+                    "自動位置合わせを実行".into()
+                } else {
+                    "Run Auto-Align".into()
+                },
+                subtitle: Some(loc.auto_align_tip().to_string()),
+                shortcut: Some("A"),
+                keywords: "auto align offset shift 自動 位置合わせ 整列 ズレ".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::SwapAB,
+                title: loc.swap_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("S"),
+                keywords: "swap reverse a b 入れ替え 入替".into(),
+                enabled: self.has_any(),
+            },
+            PaletteItem {
+                action: PaletteAction::ModeRedBlue,
+                title: format!(
+                    "{}: {}",
+                    if is_ja { "比較モード" } else { "Mode" },
+                    loc.mode_red_blue()
+                ),
+                subtitle: None,
+                shortcut: Some("1"),
+                keywords: "mode red blue overlay diff 赤青 重ね オーバーレイ".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ModeSwipe,
+                title: format!(
+                    "{}: {}",
+                    if is_ja { "比較モード" } else { "Mode" },
+                    loc.mode_swipe()
+                ),
+                subtitle: None,
+                shortcut: Some("2"),
+                keywords: "mode swipe split slider スワイプ 分割".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ModeSideBySide,
+                title: format!(
+                    "{}: {}",
+                    if is_ja { "比較モード" } else { "Mode" },
+                    loc.mode_side_by_side()
+                ),
+                subtitle: None,
+                shortcut: Some("3"),
+                keywords: "mode side by side 並べて 並列".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ModeBlink,
+                title: format!(
+                    "{}: {}",
+                    if is_ja { "比較モード" } else { "Mode" },
+                    loc.mode_blink()
+                ),
+                subtitle: None,
+                shortcut: Some("4"),
+                keywords: "mode blink flicker toggle ブリンク 点滅".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ModeHeatmap,
+                title: format!(
+                    "{}: {}",
+                    if is_ja { "比較モード" } else { "Mode" },
+                    loc.mode_heatmap()
+                ),
+                subtitle: None,
+                shortcut: Some("5"),
+                keywords: "mode heatmap thermal ヒートマップ 強度".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleLoupe,
+                title: loc.loupe_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("L"),
+                keywords: "loupe magnifier zoom 3.5x ルーペ 拡大鏡".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleChecklist,
+                title: loc.checklist_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("D"),
+                keywords: "checklist diff list panel チェックリスト 一覧".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleMinimap,
+                title: loc.minimap_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("M"),
+                keywords: "minimap overview map ミニマップ 全体図".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleBoxes,
+                title: loc.boxes_tip().to_string(),
+                subtitle: None,
+                shortcut: Some("B"),
+                keywords: "boxes highlight frames 枠 ハイライト".into(),
+                enabled: has_both,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleTheme,
+                title: if is_ja {
+                    "テーマ切替 (Dark / Light)".into()
+                } else {
+                    "Switch Theme (Dark / Light)".into()
+                },
+                subtitle: Some(
+                    if self.theme().is_dark {
+                        loc.theme_tip_to_light()
+                    } else {
+                        loc.theme_tip_to_dark()
+                    }
+                    .to_string(),
+                ),
+                shortcut: None,
+                keywords: "theme dark light appearance color テーマ ダーク ライト 外観".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleLanguage,
+                title: if is_ja {
+                    "言語切替 (日本語 / English)".into()
+                } else {
+                    "Switch Language (Japanese / English)".into()
+                },
+                subtitle: Some(loc.lang_tip().to_string()),
+                shortcut: None,
+                keywords: "language locale ja en japanese english 言語 日本語 英語".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleSendTo,
+                title: sendto_title,
+                subtitle: Some(sendto_sub),
+                shortcut: None,
+                keywords: "sendto explorer shell context menu shortcut 送る 右クリック 登録 解除"
+                    .into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::CheckUpdates,
+                title: loc.update_tip().to_string(),
+                subtitle: Some(format!("KasaneDiff v{CURRENT_VERSION}")),
+                shortcut: None,
+                keywords: "update version release check アップデート 更新 確認".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ClearWorkspace,
+                title: if is_ja {
+                    "比較をクリアして初期画面へ".into()
+                } else {
+                    "Clear Workspace".into()
+                },
+                subtitle: None,
+                shortcut: None,
+                keywords: "clear reset empty クリア リセット 初期".into(),
+                enabled: has_any,
+            },
+        ]
+    }
+
+    fn execute_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette.open {
+            return;
+        }
+        let items = self.build_palette_items();
+        let filtered = filter_items(&items, self.palette.query(cx));
+        if filtered.is_empty() {
+            return;
+        }
+        let pos = self.palette.selected_index.min(filtered.len() - 1);
+        let item = &items[filtered[pos]];
+        if item.enabled {
+            let action = item.action;
+            self.execute_palette_action(action, window, cx);
+        }
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        match action {
+            PaletteAction::OpenA => self.open_slot_dialog(SlotId::A, cx),
+            PaletteAction::OpenB => self.open_slot_dialog(SlotId::B, cx),
+            PaletteAction::TrySample => self.load_sample_pair(cx),
+            PaletteAction::OpenFolderCompare => self.open_folder_modal(cx),
+            PaletteAction::ExportHtmlReport => self.export_html_report_dialog(cx),
+            PaletteAction::SavePng => self.save_diff_png_dialog(cx),
+            PaletteAction::CopyDiff => self.copy_diff_to_clipboard(cx),
+            PaletteAction::PasteClipboard => self.paste_from_clipboard(None, cx),
+            PaletteAction::AutoAlign => self.run_auto_align(cx),
+            PaletteAction::SwapAB => self.swap_slots(cx),
+            PaletteAction::ModeRedBlue => self.set_mode(DiffMode::RedBlue, cx),
+            PaletteAction::ModeSwipe => self.set_mode(DiffMode::Swipe, cx),
+            PaletteAction::ModeSideBySide => self.set_mode(DiffMode::SideBySide, cx),
+            PaletteAction::ModeBlink => self.set_mode(DiffMode::Blink, cx),
+            PaletteAction::ModeHeatmap => self.set_mode(DiffMode::Heatmap, cx),
+            PaletteAction::ToggleLoupe => self.toggle_loupe(cx),
+            PaletteAction::ToggleChecklist => self.toggle_checklist(cx),
+            PaletteAction::ToggleMinimap => self.toggle_minimap(cx),
+            PaletteAction::ToggleBoxes => self.toggle_boxes(cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::ToggleLanguage => self.toggle_language(window, cx),
+            PaletteAction::ToggleSendTo => self.toggle_sendto(cx),
+            PaletteAction::CheckUpdates => self.open_update_modal(cx),
+            PaletteAction::ClearWorkspace => self.clear_workspace(cx),
+        }
+    }
+
+    fn on_palette_select_prev(
+        &mut self,
+        _: &PaletteSelectPrev,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette.open {
+            return;
+        }
+        let items = self.build_palette_items();
+        let len = filter_items(&items, self.palette.query(cx)).len();
+        self.palette.move_selection(-1, len);
+        cx.notify();
+    }
+
+    fn on_palette_select_next(
+        &mut self,
+        _: &PaletteSelectNext,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette.open {
+            return;
+        }
+        let items = self.build_palette_items();
+        let len = filter_items(&items, self.palette.query(cx)).len();
+        self.palette.move_selection(1, len);
+        cx.notify();
+    }
+
+    // =========================================================================
     // Theme & Language & Updater
     // =========================================================================
     fn toggle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.loc().lang.toggled_setting();
         self.settings.language = next;
         save_settings(&self.settings);
-        window.set_window_title(self.loc().window_title());
+        let loc = self.loc();
+        window.set_window_title(loc.window_title());
+        self.palette.set_placeholder(loc.palette_placeholder(), cx);
         cx.notify();
     }
 
@@ -1228,6 +2295,7 @@ impl KasaneDiffView {
             ThemeMode::Light => ThemeMode::Dark,
         };
         save_settings(&self.settings);
+        self.palette.set_theme(self.theme(), cx);
         cx.notify();
     }
 
@@ -1548,14 +2616,19 @@ impl KasaneDiffView {
     fn on_root_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
 
         if key.eq_ignore_ascii_case("escape") {
-            if self.update_modal_open
+            if self.palette.open {
+                self.close_command_palette(window, cx);
+            } else if self.folder_modal_open && !self.is_dialog_open {
+                self.folder_modal_open = false;
+                cx.notify();
+            } else if self.update_modal_open
                 && !matches!(
                     self.update_state,
                     UpdateUiState::Downloading { .. } | UpdateUiState::Verifying
@@ -1579,11 +2652,21 @@ impl KasaneDiffView {
                 match key {
                     "a" | "A" => self.paste_from_clipboard(Some(SlotId::A), cx),
                     "b" | "B" => self.paste_from_clipboard(Some(SlotId::B), cx),
+                    "f" | "F" => self.open_folder_modal(cx),
+                    "e" | "E" => self.export_html_report_dialog(cx),
                     _ => {}
                 }
                 return;
             }
             match key {
+                "o" | "O" => {
+                    let slot = if self.doc_a.is_none() || self.doc_b.is_some() {
+                        SlotId::A
+                    } else {
+                        SlotId::B
+                    };
+                    self.open_slot_dialog(slot, cx);
+                }
                 "s" | "S" => self.save_diff_png_dialog(cx),
                 "c" | "C" => self.copy_diff_to_clipboard(cx),
                 "v" | "V" => self.paste_from_clipboard(None, cx),
@@ -1637,6 +2720,8 @@ impl KasaneDiffView {
             "s" | "S" => self.swap_slots(cx),
             "pageup" => self.step_pdf_sync(-1, cx),
             "pagedown" => self.step_pdf_sync(1, cx),
+            "[" => self.step_folder_pair(-1, cx),
+            "]" => self.step_folder_pair(1, cx),
             "+" | "=" => {
                 self.canvas.step_zoom(1.25, self.canvas_size(), self.mode);
                 cx.notify();
@@ -1656,24 +2741,29 @@ impl KasaneDiffView {
         let t = self.theme();
         let loc = self.loc();
         let has_both = self.has_both();
+        let can_html = self.can_export_html();
+        let has_folder = self.folder_session.is_some();
 
         let label_a = self
             .doc_a
             .as_ref()
-            .map(|d| format!("A: {}", truncate_chars(&d.display_name, 13)))
+            .map(|d| format!("A: {}", truncate_chars(&d.display_name, 10)))
             .unwrap_or_else(|| loc.open_a().to_string());
         let label_b = self
             .doc_b
             .as_ref()
-            .map(|d| format!("B: {}", truncate_chars(&d.display_name, 13)))
+            .map(|d| format!("B: {}", truncate_chars(&d.display_name, 10)))
             .unwrap_or_else(|| loc.open_b().to_string());
 
         let swap_tip: SharedString = loc.swap_tip().into();
         let paste_a_tip: SharedString = loc.paste_a_tip().into();
         let paste_b_tip: SharedString = loc.paste_b_tip().into();
+        let folder_tip: SharedString = loc.folder_tip().into();
         let export_tip: SharedString = loc.export_png_tip().into();
+        let html_tip: SharedString = loc.export_html_tip().into();
         let copy_tip: SharedString = loc.copy_img_tip().into();
         let lang_tip: SharedString = loc.lang_tip().into();
+        let palette_tip: SharedString = loc.palette_tip().into();
         let theme_tip: SharedString = if t.is_dark {
             loc.theme_tip_to_light().into()
         } else {
@@ -1831,6 +2921,41 @@ impl KasaneDiffView {
                                     .text_color(t.text_secondary)
                                     .child(loc.paste_btn()),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-folder-compare")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if has_folder && self.folder_panel_open {
+                                t.accent
+                            } else {
+                                t.bg_control
+                            })
+                            .border_1()
+                            .border_color(if has_folder { t.accent } else { t.border })
+                            .flex()
+                            .items_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .when(!(has_folder && self.folder_panel_open), |el| {
+                                el.hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
+                            })
+                            .tooltip(move |_, cx| SimpleTooltip::build(folder_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_or_open_folder_compare(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if has_folder && self.folder_panel_open {
+                                        t.accent_text
+                                    } else {
+                                        t.text_primary
+                                    })
+                                    .child(loc.folder_btn()),
+                            ),
                     ),
             )
             // Center: 5 visual comparison modes
@@ -1873,7 +2998,7 @@ impl KasaneDiffView {
                             )
                     })),
             )
-            // Right: Export / Copy / Lang / Theme / Updater
+            // Right: Export PNG / HTML / Copy / Lang / Theme / Updater / Command Palette
             .child(
                 div()
                     .flex()
@@ -1884,7 +3009,7 @@ impl KasaneDiffView {
                         div()
                             .id("btn-save-png")
                             .h(px(28.0))
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .rounded(px(6.0))
                             .bg(t.bg_control)
                             .border_1()
@@ -1901,16 +3026,43 @@ impl KasaneDiffView {
                             })
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(if has_both { t.text_primary } else { t.text_muted })
-                                    .child(loc.export_png()),
+                                    .child(loc.export_png_short()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-export-html")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(if can_html { t.accent_border } else { t.border })
+                            .flex()
+                            .items_center()
+                            .tooltip(move |_, cx| SimpleTooltip::build(html_tip.clone(), t, cx))
+                            .when(can_html, |el| {
+                                el.cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_html_report_dialog(cx);
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if can_html { t.accent } else { t.text_muted })
+                                    .child(loc.export_html_btn()),
                             ),
                     )
                     .child(
                         div()
                             .id("btn-copy-dib")
                             .h(px(28.0))
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .rounded(px(6.0))
                             .bg(t.bg_control)
                             .border_1()
@@ -1927,7 +3079,7 @@ impl KasaneDiffView {
                             })
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(if has_both { t.text_primary } else { t.text_muted })
                                     .child(loc.copy_img()),
                             ),
@@ -2010,6 +3162,36 @@ impl KasaneDiffView {
                                         .bg(t.accent),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-palette")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if self.palette.open { t.accent } else { t.bg_control })
+                            .border_1()
+                            .border_color(if self.palette.open { t.accent } else { t.border })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
+                            .tooltip(move |_, cx| SimpleTooltip::build(palette_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_command_palette(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if self.palette.open {
+                                        t.accent_text
+                                    } else {
+                                        t.accent
+                                    })
+                                    .child(">_"),
+                            ),
                     ),
             )
     }
@@ -3208,6 +4390,7 @@ impl KasaneDiffView {
     fn render_empty_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let loc = self.loc();
+        let sample_tip: SharedString = loc.try_sample_tip().into();
 
         div()
             .flex_1()
@@ -3217,24 +4400,24 @@ impl KasaneDiffView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(18.0))
+            .gap(px(14.0))
             .px(px(24.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(20.0))
+                            .text_size(px(19.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text_primary)
                             .child(loc.drop_title()),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .text_color(t.text_muted)
                             .child(loc.drop_subtitle()),
                     )
@@ -3250,12 +4433,12 @@ impl KasaneDiffView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(18.0))
+                    .gap(px(16.0))
                     .child(
                         div()
                             .id("drop-card-a")
-                            .w(px(300.0))
-                            .h(px(196.0))
+                            .w(px(290.0))
+                            .h(px(164.0))
                             .rounded(px(12.0))
                             .bg(t.bg_card)
                             .border_2()
@@ -3264,8 +4447,8 @@ impl KasaneDiffView {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(8.0))
-                            .px(px(16.0))
+                            .gap(px(6.0))
+                            .px(px(14.0))
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.bg_control_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3273,16 +4456,16 @@ impl KasaneDiffView {
                             }))
                             .child(
                                 div()
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .rounded(px(20.0))
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded(px(18.0))
                                     .bg(rgba(0x06b6d426))
                                     .border_1()
                                     .border_color(t.slot_a)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(18.0))
+                                    .text_size(px(16.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.slot_a)
                                     .child("A"),
@@ -3296,7 +4479,7 @@ impl KasaneDiffView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(t.text_muted)
                                     .child(loc.slot_a_hint()),
                             )
@@ -3314,8 +4497,8 @@ impl KasaneDiffView {
                     .child(
                         div()
                             .id("drop-card-b")
-                            .w(px(300.0))
-                            .h(px(196.0))
+                            .w(px(290.0))
+                            .h(px(164.0))
                             .rounded(px(12.0))
                             .bg(t.bg_card)
                             .border_2()
@@ -3324,8 +4507,8 @@ impl KasaneDiffView {
                             .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(8.0))
-                            .px(px(16.0))
+                            .gap(px(6.0))
+                            .px(px(14.0))
                             .cursor(CursorStyle::PointingHand)
                             .hover(move |s| s.bg(t.bg_control_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3333,16 +4516,16 @@ impl KasaneDiffView {
                             }))
                             .child(
                                 div()
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .rounded(px(20.0))
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded(px(18.0))
                                     .bg(rgba(0xf43f5e26))
                                     .border_1()
                                     .border_color(t.slot_b)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(18.0))
+                                    .text_size(px(16.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.slot_b)
                                     .child("B"),
@@ -3356,7 +4539,7 @@ impl KasaneDiffView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(t.text_muted)
                                     .child(loc.slot_b_hint()),
                             )
@@ -3372,6 +4555,716 @@ impl KasaneDiffView {
                             ),
                     ),
             )
+            // 3-Second Onboarding CTA: One-click Sample Drawings + Folder Batch Compare
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("btn-try-sample")
+                            .h(px(34.0))
+                            .px(px(16.0))
+                            .rounded(px(8.0))
+                            .bg(t.accent)
+                            .border_1()
+                            .border_color(t.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.accent_hover))
+                            .tooltip(move |_, cx| SimpleTooltip::build(sample_tip.clone(), t, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_sample_pair(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_text)
+                                    .child(loc.try_sample_btn()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-empty-folder-compare")
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_control)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .flex()
+                            .items_center()
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_folder_modal(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .child(loc.compare_folders_btn()),
+                            ),
+                    ),
+            )
+            // Primary 3 shortcut keycaps (deku-ux-kit)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(keycap("Ctrl+O", t))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(loc.shortcut_open_label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(keycap("Ctrl+K", t))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(loc.shortcut_palette_label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(keycap("Ctrl+V", t))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(loc.shortcut_paste_label()),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_folder_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let session = self.folder_session.as_ref()?;
+        if !self.folder_panel_open {
+            return None;
+        }
+        let t = self.theme();
+        let loc = self.loc();
+        let counts = session.counts();
+        let filtered = session.filtered_indices();
+        let dir_a_name = session
+            .dir_a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("A");
+        let dir_b_name = session
+            .dir_b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("B");
+        let prev_tip: SharedString = loc.folder_prev_tip().into();
+        let next_tip: SharedString = loc.folder_next_tip().into();
+        let check_tip: SharedString = loc.checklist_checked_tip().into();
+
+        Some(
+            div()
+                .id("folder-compare-panel")
+                .w(px(272.0))
+                .h_full()
+                .flex_shrink_0()
+                .bg(t.bg_toolbar)
+                .border_r_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                // Header
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(loc.folder_panel_title()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            mini_btn(
+                                                "btn-folder-change",
+                                                loc.folder_change_btn(),
+                                                false,
+                                                t,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_folder_modal(cx);
+                                            })),
+                                        )
+                                        .child(
+                                            mini_btn("btn-folder-close", "✕", false, t).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.close_folder_session(cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(format!(
+                                    "{} ⇄ {}",
+                                    truncate_chars(dir_a_name, 14),
+                                    truncate_chars(dir_b_name, 14)
+                                )),
+                        )
+                        // Summary counts / scanning status
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.5))
+                                .child(if session.scanning {
+                                    div()
+                                        .text_color(t.accent)
+                                        .child(loc.folder_scanning_progress(
+                                            session.scanned_count,
+                                            session.total_to_scan,
+                                        ))
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_color(if counts.different > 0 {
+                                                    t.slot_b
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "{} {}",
+                                                    loc.folder_status_diff(),
+                                                    counts.different
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(t.success)
+                                                .child(format!(
+                                                    "{} {}",
+                                                    loc.folder_status_same(),
+                                                    counts.identical
+                                                )),
+                                        )
+                                        .when(counts.only_a + counts.only_b > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(t.slot_a)
+                                                    .child(format!(
+                                                        "+{}",
+                                                        counts.only_a + counts.only_b
+                                                    )),
+                                            )
+                                        })
+                                })
+                                .child(
+                                    div()
+                                        .text_color(t.text_secondary)
+                                        .child(format!("✓ {}/{}", counts.reviewed, counts.total)),
+                                ),
+                        )
+                        // Filter + Prev/Next controls
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    mini_btn(
+                                        "btn-folder-filter-diff",
+                                        loc.folder_filter_diff_only(),
+                                        session.filter_diff_only,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_folder_filter_diff_only(cx);
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            mini_btn("btn-folder-prev", "◀", false, t)
+                                                .tooltip(move |_, cx| {
+                                                    SimpleTooltip::build(prev_tip.clone(), t, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_folder_pair(-1, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            mini_btn("btn-folder-next", "▶", false, t)
+                                                .tooltip(move |_, cx| {
+                                                    SimpleTooltip::build(next_tip.clone(), t, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.step_folder_pair(1, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+                // Scrollable entry list (.id() before .overflow_y_scroll())
+                .child(
+                    div()
+                        .id("folder-diff-list")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .when(filtered.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .py(px(20.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .child(loc.folder_empty_list()),
+                            )
+                        })
+                        .children(filtered.into_iter().map(|idx| {
+                            let entry = &session.entries[idx];
+                            let is_sel = session.selected_index == Some(idx);
+                            let is_rev = entry.reviewed;
+                            let tip_clone = check_tip.clone();
+                            let (badge_txt, badge_color) = match entry.status {
+                                FolderPairStatus::Different => (loc.folder_status_diff(), t.slot_b),
+                                FolderPairStatus::Identical => {
+                                    (loc.folder_status_same(), t.success)
+                                }
+                                FolderPairStatus::OnlyInA => {
+                                    (loc.folder_status_only_a(), t.slot_a)
+                                }
+                                FolderPairStatus::OnlyInB => {
+                                    (loc.folder_status_only_b(), t.warn)
+                                }
+                                FolderPairStatus::Error => (loc.folder_status_err(), t.danger),
+                                FolderPairStatus::Pending => {
+                                    (loc.folder_status_pending(), t.text_muted)
+                                }
+                            };
+                            let detail = match entry.status {
+                                FolderPairStatus::Different => {
+                                    let pct = entry.diff_percent.unwrap_or(0.0);
+                                    format!("Δ {pct:.2}%  ({} reg)", entry.diff_regions)
+                                }
+                                FolderPairStatus::Identical => "Δ 0.00%".to_string(),
+                                FolderPairStatus::Error => entry
+                                    .error_msg
+                                    .as_deref()
+                                    .map(|e| truncate_chars(e, 26))
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
+
+                            div()
+                                .id(("folder-row", idx))
+                                .w_full()
+                                .px(px(7.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(if is_sel { t.card_selected_bg } else { t.bg_card })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    t.accent
+                                } else if is_rev {
+                                    t.success
+                                } else {
+                                    t.border
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .hover(move |s| s.border_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_folder_entry(idx, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.bg_control)
+                                                        .border_1()
+                                                        .border_color(badge_color)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(badge_color)
+                                                        .child(badge_txt),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(if is_sel {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if is_rev {
+                                                            t.text_muted
+                                                        } else {
+                                                            t.text_primary
+                                                        })
+                                                        .truncate()
+                                                        .child(entry.rel_path.clone()),
+                                                ),
+                                        )
+                                        .when(!detail.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_muted)
+                                                    .truncate()
+                                                    .child(detail),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("folder-rev", idx))
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(5.0))
+                                        .bg(if is_rev { t.success } else { t.bg_control })
+                                        .border_1()
+                                        .border_color(if is_rev {
+                                            t.success
+                                        } else {
+                                            t.border_strong
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .tooltip(move |_, cx| {
+                                            SimpleTooltip::build(tip_clone.clone(), t, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_folder_entry_reviewed(idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if is_rev {
+                                                    rgb(0xffffff).into()
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child("✓"),
+                                        ),
+                                )
+                        })),
+                ),
+        )
+    }
+
+    fn render_folder_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.folder_modal_open {
+            return None;
+        }
+        let t = self.theme();
+        let loc = self.loc();
+        let path_a_text = self
+            .folder_pick_a
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| loc.folder_not_selected().to_string());
+        let path_b_text = self
+            .folder_pick_b
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| loc.folder_not_selected().to_string());
+        let can_start = self.folder_pick_a.is_some() && self.folder_pick_b.is_some();
+
+        Some(
+            div()
+                .id("folder-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(t.modal_backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if !this.is_dialog_open {
+                            this.folder_modal_open = false;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .id("folder-modal-card")
+                        .w(px(490.0))
+                        .p(px(18.0))
+                        .rounded(px(10.0))
+                        .bg(t.bg_card)
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .child(loc.folder_modal_title()),
+                                )
+                                .child(mini_btn("btn-fmodal-x", "✕", false, t).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.folder_modal_open = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.text_secondary)
+                                .child(loc.folder_modal_desc()),
+                        )
+                        // Folder A picker row
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.slot_a)
+                                        .child(loc.folder_a_label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(30.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.bg_subbar)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(if self.folder_pick_a.is_some()
+                                                        {
+                                                            t.text_primary
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .truncate()
+                                                        .child(path_a_text),
+                                                ),
+                                        )
+                                        .child(
+                                            modal_btn(
+                                                "btn-pick-folder-a",
+                                                loc.folder_select_btn(),
+                                                false,
+                                                t,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_folder_dialog(SlotId::A, cx);
+                                            })),
+                                        ),
+                                ),
+                        )
+                        // Folder B picker row
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.slot_b)
+                                        .child(loc.folder_b_label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(30.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.bg_subbar)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(if self.folder_pick_b.is_some()
+                                                        {
+                                                            t.text_primary
+                                                        } else {
+                                                            t.text_muted
+                                                        })
+                                                        .truncate()
+                                                        .child(path_b_text),
+                                                ),
+                                        )
+                                        .child(
+                                            modal_btn(
+                                                "btn-pick-folder-b",
+                                                loc.folder_select_btn(),
+                                                false,
+                                                t,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_folder_dialog(SlotId::B, cx);
+                                            })),
+                                        ),
+                                ),
+                        )
+                        // Footer buttons
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(modal_btn("btn-fmodal-cancel", loc.close(), false, t).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.folder_modal_open = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    modal_btn(
+                                        "btn-fmodal-start",
+                                        loc.folder_start_btn(),
+                                        can_start,
+                                        t,
+                                    )
+                                    .when(!can_start, |el| el.opacity(0.45))
+                                    .when(can_start, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            if let (Some(a), Some(b)) =
+                                                (this.folder_pick_a.clone(), this.folder_pick_b.clone())
+                                            {
+                                                this.start_folder_compare(a, b, cx);
+                                            }
+                                        }))
+                                    }),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
@@ -3800,6 +5693,36 @@ impl Render for KasaneDiffView {
 
         let bounds_slot = Rc::clone(&self.canvas.last_bounds);
         let toast_left = self.has_both();
+        let palette_overlay = if self.palette.open {
+            let items = self.build_palette_items();
+            let labels = PaletteLabels {
+                empty_message: loc.palette_empty().to_string(),
+                hint_navigate: loc.palette_hint_nav().to_string(),
+                hint_run: loc.palette_hint_run().to_string(),
+                hint_close: loc.palette_hint_close().to_string(),
+            };
+            render_command_palette(
+                &self.palette,
+                &items,
+                t,
+                labels,
+                |this: &mut Self, window, cx| this.close_command_palette(window, cx),
+                Self::on_palette_select_prev,
+                Self::on_palette_select_next,
+                |this: &mut Self, idx, cx| {
+                    if this.palette.selected_index != idx {
+                        this.palette.selected_index = idx;
+                        cx.notify();
+                    }
+                },
+                |this: &mut Self, action, window, cx| {
+                    this.execute_palette_action(action, window, cx);
+                },
+                cx,
+            )
+        } else {
+            None
+        };
 
         div()
             .id("kasanediff-root")
@@ -3811,6 +5734,9 @@ impl Render for KasaneDiffView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -3846,7 +5772,7 @@ impl Render for KasaneDiffView {
             .children(self.render_overlay_bar(cx))
             // Optional Row 4: Contextual PDF controls bar
             .children(self.render_pdf_bar(cx))
-            // Main workspace (Canvas + Minimap on left, collapsible Diff Checklist on right)
+            // Main workspace (Optional Folder Panel on left, Canvas + Minimap center, Checklist right)
             .child(
                 div()
                     .relative()
@@ -3855,6 +5781,7 @@ impl Render for KasaneDiffView {
                     .w_full()
                     .flex()
                     .overflow_hidden()
+                    .children(self.render_folder_panel(cx))
                     .when(!self.has_any(), |el| el.child(self.render_empty_workspace(cx)))
                     .when(self.has_any(), |el| {
                         el.child(
@@ -3927,8 +5854,12 @@ impl Render for KasaneDiffView {
                         ),
                 )
             })
+            // Folder batch compare modal (.occlude())
+            .children(self.render_folder_modal(cx))
             // Update modal (.occlude())
             .children(self.render_update_modal(cx))
+            // Command Palette (.occlude())
+            .children(palette_overlay)
             // Native file dialog open shield (.occlude())
             .when(self.is_dialog_open, |el| {
                 el.child(

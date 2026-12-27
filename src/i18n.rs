@@ -97,10 +97,6 @@ impl Texts {
         self.pick("ヒートマップ", "Heatmap")
     }
 
-    pub fn export_png(self) -> &'static str {
-        self.pick("PNG保存", "Save PNG")
-    }
-
     pub fn export_png_tip(self) -> &'static str {
         self.pick("現在の差分ビューを PNG 保存 (Ctrl+S)", "Save current diff view as PNG (Ctrl+S)")
     }
@@ -468,5 +464,259 @@ impl Texts {
             "クリップボードに画像または対応ファイルがありません",
             "No image or supported file found in clipboard",
         )
+    }
+
+    // --- v0.3.0 deku-ux-kit & Folder Compare & HTML Report strings ---
+
+    pub fn export_png_short(self) -> &'static str {
+        "PNG"
+    }
+
+    pub fn export_html_btn(self) -> &'static str {
+        "HTML"
+    }
+
+    pub fn export_html_tip(self) -> &'static str {
+        self.pick(
+            "差分レポート HTML（印刷 PDF 対応）を書き出す (Ctrl+Shift+E)",
+            "Export self-contained printable HTML diff report (Ctrl+Shift+E)",
+        )
+    }
+
+    pub fn folder_btn(self) -> &'static str {
+        self.pick("フォルダ", "Folders")
+    }
+
+    pub fn folder_tip(self) -> &'static str {
+        self.pick(
+            "フォルダ丸ごと一括比較を開く (Ctrl+Shift+F)",
+            "Open Folder Batch Compare (Ctrl+Shift+F)",
+        )
+    }
+
+    pub fn palette_tip(self) -> &'static str {
+        self.pick("コマンドパレットを開く (Ctrl+K)", "Open Command Palette (Ctrl+K)")
+    }
+
+    pub fn try_sample_btn(self) -> &'static str {
+        self.pick("サンプル図面で比較を試す", "Try Sample Drawings")
+    }
+
+    pub fn try_sample_tip(self) -> &'static str {
+        self.pick(
+            "改訂前後のテスト図面を生成して即オーバーレイ比較を体験",
+            "Generate Before/After demo drawings and inspect visual diff immediately",
+        )
+    }
+
+    pub fn compare_folders_btn(self) -> &'static str {
+        self.pick("フォルダ一括比較", "Compare Folders")
+    }
+
+    pub fn shortcut_open_label(self) -> &'static str {
+        self.pick("ファイルを開く", "Open File")
+    }
+
+    pub fn shortcut_palette_label(self) -> &'static str {
+        self.pick("コマンド検索", "Commands")
+    }
+
+    pub fn shortcut_paste_label(self) -> &'static str {
+        self.pick("貼付比較", "Paste Diff")
+    }
+
+    pub fn toast_sample_loaded(self) -> &'static str {
+        self.pick(
+            "サンプル図面（Rev A / Rev B）を読み込みました",
+            "Loaded sample drawings (Rev A / Rev B)",
+        )
+    }
+
+    pub fn toast_cleared(self) -> &'static str {
+        self.pick("比較をクリアしました", "Cleared workspace")
+    }
+
+    pub fn sendto_register_title(self) -> &'static str {
+        self.pick("エクスプローラー「送る」に登録", "Register in Explorer 'Send to'")
+    }
+
+    pub fn sendto_unregister_title(self) -> &'static str {
+        self.pick("エクスプローラー「送る」から解除", "Remove from Explorer 'Send to'")
+    }
+
+    pub fn sendto_register_sub(self) -> &'static str {
+        self.pick(
+            "2 ファイルまたは 2 フォルダを右クリック「送る」から即比較",
+            "Right-click 2 files or 2 folders -> Send to -> KasaneDiff",
+        )
+    }
+
+    pub fn sendto_unregister_sub(self) -> &'static str {
+        self.pick(
+            "登録済み — SendTo フォルダから KasaneDiff.lnk を削除",
+            "Registered — remove KasaneDiff.lnk from Windows SendTo",
+        )
+    }
+
+    pub fn toast_sendto_registered(self) -> &'static str {
+        self.pick(
+            "エクスプローラー「送る」へ KasaneDiff を登録しました",
+            "Registered KasaneDiff in Explorer 'Send to'",
+        )
+    }
+
+    pub fn toast_sendto_unregistered(self) -> &'static str {
+        self.pick(
+            "エクスプローラー「送る」から KasaneDiff を解除しました",
+            "Removed KasaneDiff from Explorer 'Send to'",
+        )
+    }
+
+    pub fn palette_placeholder(self) -> &'static str {
+        self.pick(
+            "コマンドを検索... (フォルダ, HTML, サンプル, 送る, Dark)",
+            "Search commands... (folder, HTML, sample, SendTo, dark)",
+        )
+    }
+
+    pub fn palette_empty(self) -> &'static str {
+        self.pick("一致するコマンドがありません", "No matching commands")
+    }
+
+    pub fn palette_hint_nav(self) -> &'static str {
+        self.pick("↑↓ 移動", "↑↓ Navigate")
+    }
+
+    pub fn palette_hint_run(self) -> &'static str {
+        self.pick("Enter 実行", "Enter Run")
+    }
+
+    pub fn palette_hint_close(self) -> &'static str {
+        self.pick("Esc 閉じる", "Esc Close")
+    }
+
+    pub fn folder_modal_title(self) -> &'static str {
+        self.pick("フォルダ丸ごと一括比較", "Folder Batch Compare")
+    }
+
+    pub fn folder_modal_desc(self) -> &'static str {
+        self.pick(
+            "改訂前フォルダ A と改訂後フォルダ B を選択して、同名の画像・PDF を一括比較します。",
+            "Select Base Folder A and Revised Folder B to batch-compare matching images and PDFs.",
+        )
+    }
+
+    pub fn folder_a_label(self) -> &'static str {
+        self.pick("改訂前フォルダ A", "Base Folder A")
+    }
+
+    pub fn folder_b_label(self) -> &'static str {
+        self.pick("改訂後フォルダ B", "Revised Folder B")
+    }
+
+    pub fn folder_select_btn(self) -> &'static str {
+        self.pick("選択...", "Browse...")
+    }
+
+    pub fn folder_not_selected(self) -> &'static str {
+        self.pick("フォルダ未選択", "Not selected")
+    }
+
+    pub fn folder_start_btn(self) -> &'static str {
+        self.pick("一括比較を開始", "Start Batch Compare")
+    }
+
+    pub fn folder_dialog_a(self) -> &'static str {
+        self.pick("改訂前フォルダ (A) を選択", "Select Base Folder (A)")
+    }
+
+    pub fn folder_dialog_b(self) -> &'static str {
+        self.pick("改訂後フォルダ (B) を選択", "Select Revised Folder (B)")
+    }
+
+    pub fn folder_panel_title(self) -> &'static str {
+        self.pick("フォルダ比較", "Folder Diff")
+    }
+
+    pub fn folder_filter_diff_only(self) -> &'static str {
+        self.pick("差分ありのみ", "Diff Only")
+    }
+
+    pub fn folder_change_btn(self) -> &'static str {
+        self.pick("変更", "Change")
+    }
+
+    pub fn folder_prev_tip(self) -> &'static str {
+        self.pick("前のペアへ ([)", "Previous pair ([)")
+    }
+
+    pub fn folder_next_tip(self) -> &'static str {
+        self.pick("次のペアへ (])", "Next pair (])")
+    }
+
+    pub fn folder_status_diff(self) -> &'static str {
+        self.pick("差分", "Diff")
+    }
+
+    pub fn folder_status_same(self) -> &'static str {
+        self.pick("一致", "Same")
+    }
+
+    pub fn folder_status_only_a(self) -> &'static str {
+        self.pick("Aのみ", "A only")
+    }
+
+    pub fn folder_status_only_b(self) -> &'static str {
+        self.pick("Bのみ", "B only")
+    }
+
+    pub fn folder_status_err(self) -> &'static str {
+        self.pick("エラー", "Error")
+    }
+
+    pub fn folder_status_pending(self) -> &'static str {
+        self.pick("解析中", "Scan")
+    }
+
+    pub fn folder_empty_list(self) -> &'static str {
+        self.pick("表示する項目がありません", "No files match the current filter")
+    }
+
+    pub fn folder_scanning_progress(self, done: usize, total: usize) -> String {
+        if self.lang.is_ja() {
+            format!("スキャン中 {done}/{total}...")
+        } else {
+            format!("Scanning {done}/{total}...")
+        }
+    }
+
+    pub fn folder_toast_done(self, diff: usize, total: usize) -> String {
+        if self.lang.is_ja() {
+            format!("フォルダ比較完了: {total} 件中 {diff} 件に差分あり")
+        } else {
+            format!("Folder compare complete: {diff} of {total} files have differences")
+        }
+    }
+
+    pub fn folder_drop_only_one_hint(self) -> &'static str {
+        self.pick(
+            "フォルダ A に設定しました。フォルダ B を選択して一括比較を開始できます。",
+            "Assigned to Folder A. Select Folder B to start batch comparison.",
+        )
+    }
+
+    pub fn dialog_save_html_title(self) -> &'static str {
+        self.pick(
+            "差分レポート (HTML) を保存",
+            "Export Diff Report (HTML)",
+        )
+    }
+
+    pub fn toast_html_exporting(self) -> &'static str {
+        self.pick("HTML レポートを生成中...", "Generating HTML report...")
+    }
+
+    pub fn toast_html_saved_prefix(self) -> &'static str {
+        self.pick("HTML レポートを書き出しました: ", "Exported HTML report: ")
     }
 }
