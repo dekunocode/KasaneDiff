@@ -9,7 +9,11 @@
 ![KasaneDiff 深色主题 — 红蓝叠加、差异检查清单与全局小地图](docs/images/kasanediff-overlay-dark.png)
 
 <details>
-<summary>浅色主题与卷帘对比模式（Light Theme / Swipe Mode）截图</summary>
+<summary>文件夹批量对比、命令面板与浅色主题（卷帘对比）截图</summary>
+
+![KasaneDiff 深色主题 — 文件夹批量对比](docs/images/kasanediff-batch-dark.png)
+
+![KasaneDiff 深色主题 — 命令面板 (Ctrl+K)](docs/images/kasanediff-palette-dark.png)
 
 ![KasaneDiff 浅色主题 — 卷帘对比](docs/images/kasanediff-split-light.png)
 
@@ -53,7 +57,22 @@
 - **`Ctrl+V` 连续粘贴对比（`CF_DIB` / `CF_HDROP`）**：A 为空则填入 A；A 已有而 B 为空则填入 B；两者皆有时自动将 **A←旧B、B←新图** 移位并立即对比（亦支持 `Ctrl+Shift+A` / `Ctrl+Shift+B` 及槽位独立粘贴按钮）。
 - **导出与复制**：按 **`Ctrl+S`** 将当前对比视图保存为 PNG，或按 **`Ctrl+C`** 以 `CF_DIB` 格式复制到 Windows 剪贴板，方便直接粘贴至聊天工具或评审报告。
 
-### 8. 日 / 英界面、深浅主题 & SHA-256 应用内自更新
+### 8. 文件夹批量对比 & 仅显示差异连续审阅（`Ctrl+Shift+F`）
+- 选择改前文件夹 A 与改后文件夹 B 后，自动配对同名图片/PDF 并在后台并行评估差异（亦支持通过命令行直接传入两个文件夹）。
+- 左侧面板显示 **`差异 / 一致 / 仅 A / 仅 B`** 统计与状态徽章，支持 **“仅显示差异”** 筛选、**`[` / `]`** 键连续切换差异文件以及逐项 `✓` 审阅进度管理。
+
+### 9. 自包含、可打印 PDF 的 HTML 差异报告导出（`Ctrl+Shift+E`）
+- 可将单对图纸或整个文件夹批量对比结果导出为**单个自包含 HTML 文件**（预览图以 Base64 内嵌），无需外部依赖，并针对浏览器打印另存为 PDF 进行了排版优化。
+- 报告包含差异率（`Δ %`）、差异区域数量、审阅状态与叠加预览图，便于评审分享与归档。
+
+### 10. `Ctrl+K` 命令面板 & 资源管理器「发送到 (SendTo)」集成
+- 按 **`Ctrl+K`**（或点击工具栏右上角 **`>_`** 按钮）即可打开命令面板，使用日英关键词或快捷键名称快速搜索并执行对比模式切换、文件夹对比、HTML 导出、主题切换等操作。
+- 支持直接从命令面板一键注册或取消注册 Windows 资源管理器右键 **「发送到 (SendTo)」** 快捷方式（同时支持选中 2 个文件或 2 个文件夹启动）。
+
+### 11. 示例图纸对比新手引导
+- 在未加载文件的初始界面点击 **「使用示例图纸体验对比」** 按钮，即可自动生成包含 3 处典型工程修订的 Rev A / Rev B 示例图纸，立即体验红蓝叠加对比与差异检查清单。
+
+### 12. 日 / 英界面、深浅主题 & SHA-256 应用内自更新
 - 可在工具栏一键切换 **日语 / 英语界面** 及 **深色 / 浅色主题**（偏好设置与窗口位置自动保存于 `%APPDATA%\KasaneDiff\settings.json`）。
 - 支持点击工具栏更新按钮（`↻`）或启动自动检查 GitHub Releases 最新版本，并提供 **SHA-256 校验的应用内自更新**（下次启动自动清理 `.old` 备份）。
 
@@ -92,6 +111,10 @@
 | `Ctrl+1` | 100% 原比例显示 |
 | `+` / `-` | 放大 / 缩小 |
 | `S` | 互换 A 与 B |
+| `Ctrl+K` | 打开命令面板（检索操作 / SendTo 注册与取消） |
+| `Ctrl+Shift+F` | 打开文件夹批量对比 |
+| `[` / `]` | 切换至上一个 / 下一个文件夹配对（联动差异筛选） |
+| `Ctrl+Shift+E` | 导出自包含 HTML 差异报告（支持打印为 PDF） |
 | `Ctrl+V` | 粘贴剪贴板图片/文件进行对比（A → B → 自动移位） |
 | `Ctrl+Shift+A` / `Ctrl+Shift+B` | 从剪贴板单独粘贴至 A / B 槽位 |
 | `Ctrl+S` | 将当前对比视图保存为 PNG |
@@ -112,8 +135,8 @@ cargo clippy --all-targets -- -D warnings
 # 发布构建（已嵌入图标、版本信息与 PDFium 运行时）
 cargo build --release
 
-# 运行（可通过命令行参数直接传入对比文件 A 与 B）
-.\target\release\kasanediff.exe [file_a] [file_b]
+# 运行（可通过命令行参数直接传入对比文件或文件夹 A 与 B）
+.\target\release\kasanediff.exe [file_or_dir_a] [file_or_dir_b]
 ```
 
 ---
@@ -122,19 +145,23 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Windows x64 发布自动构建工作流
-├── docs/images/          # README 截图 (Overlay Dark / Swipe Light)
+├── docs/images/          # README 截图 (Overlay / Batch / Palette / Swipe)
 ├── native/               # 内置 PDFium 运行时 (pdfium.dll)
 ├── resources/            # Win32 应用图标与版本信息 (.rc / .ico / .png)
 └── src/
-    ├── main.rs           # 应用启动、命令行参数与窗口状态持久化
+    ├── main.rs           # 应用启动、命令行参数（文件/文件夹）与窗口状态持久化
     ├── settings.rs       # JSON 配置读写、校验与显示器边界检查
     ├── i18n.rs           # 日语 / 英语界面文案
     ├── loader.rs         # 图片与 PDF 统一加载器
     ├── pdf_runtime.rs    # 内置 PDFium 解压、高清光栅化与页码同步
     ├── diff_engine.rs    # 红蓝合成、热力图、差异率计算与连通域聚类
+    ├── folder_diff.rs    # 文件夹批量配对、差异评估与仅差异连续审阅
+    ├── html_report.rs    # Base64 内嵌自包含 HTML 差异报告生成器
+    ├── sample_pair.rs    # 新手引导用示例技术图纸对生成器
+    ├── sendto.rs         # Windows 资源管理器「发送到 (SendTo)」注册 / 取消
     ├── updater.rs        # 基于 WinHTTP / BCrypt 的 SHA-256 校验自更新模块
     ├── win32.rs          # Win32 窗口图标与 CF_DIB 剪贴板写入
-    └── ui/               # GPUI 工具栏、对比画布、主题与更新弹窗
+    └── ui/               # GPUI 工具栏、对比画布、命令面板、主题与更新弹窗
 ```
 
 ---

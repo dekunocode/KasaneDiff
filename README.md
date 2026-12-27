@@ -9,7 +9,11 @@
 ![KasaneDiff Dark Theme — Red/Blue Overlay, Checklist & Minimap](docs/images/kasanediff-overlay-dark.png)
 
 <details>
-<summary>ライトテーマ・スワイプ比較（Light Theme / Swipe Mode）のスクリーンショット</summary>
+<summary>フォルダ一括比較・コマンドパレット・ライトテーマ（Swipe）のスクリーンショット</summary>
+
+![KasaneDiff Dark Theme — Folder Batch Compare](docs/images/kasanediff-batch-dark.png)
+
+![KasaneDiff Dark Theme — Command Palette (Ctrl+K)](docs/images/kasanediff-palette-dark.png)
 
 ![KasaneDiff Light Theme — Swipe Comparison](docs/images/kasanediff-split-light.png)
 
@@ -53,7 +57,22 @@
 - **`Ctrl+V` 連続貼り付け（`CF_DIB` / `CF_HDROP`）**: A が空なら A、A があり B が空なら B、両方埋まっていれば **A←旧B・B←新規画像** へ自動シフトして即比較できます（`Ctrl+Shift+A` / `Ctrl+Shift+B` で個別スロット貼り付け、各スロットの「貼付」ボタンにも対応）。
 - **書き出し**: 現在の比較ビューを **`Ctrl+S`** で PNG ファイル保存、または **`Ctrl+C`** で Windows クリップボード（`CF_DIB`）へ直接コピーし、チャットや報告書へそのまま貼り付けられます。
 
-### 8. 日 / 英 UI・Dark / Light テーマ・SHA-256 アプリ内自己更新
+### 8. フォルダ丸ごと一括比較 & 差分ありフィルタ連続レビュー（`Ctrl+Shift+F`）
+- 改訂前フォルダ A と改訂後フォルダ B を指定すると、同名の画像・PDF を自動でペアリングしてバックグラウンド評価します（CLI 引数に 2 フォルダを渡す起動にも対応）。
+- 左サイドパネルに **`差分 / 一致 / Aのみ / Bのみ`** の件数サマリーとステータスバッジを表示。**「差分ありのみ」** フィルタと **`[` / `]`** キーで変更ファイルだけを連続レビューでき、ファイルごとの確認済み `✓` 進捗管理にも対応します。
+
+### 9. 自己完結・印刷 PDF 対応 HTML 差分レポート書き出し（`Ctrl+Shift+E`）
+- 単一ペアおよびフォルダ一括比較の結果を、画像を Base64 埋め込みした**単一・自己完結 HTML ファイル**として書き出せます（外部ファイル不要・ブラウザ印刷からそのまま PDF 化可能）。
+- 差分率（`Δ %`）・差分領域数・チェック状況・各図面のオーバーレイプレビューを整理した共有・保管向けレポートを即座に生成します。
+
+### 10. `Ctrl+K` コマンドパレット & SendTo 右クリック登録 / 解除
+- **`Ctrl+K`**（またはツールバー右端の `>_` ボタン）でコマンドパレットを開き、日英キーワードやショートカット名で比較モード切替・フォルダ比較・HTML レポート書き出し・テーマ切替などを素早く検索・実行できます。
+- コマンドパレットからエクスプローラーの **「送る (SendTo)」** メニューへの登録／解除をワンクリックで行えます（ファイル 2 個・フォルダ 2 個のどちらでも右クリック起動可能）。
+
+### 11. サンプル図面比較オンボーディング
+- ファイル未読込の初期画面から **「サンプル図面で比較を試す」** を押すと、意図的な 3 箇所の改訂を含む Rev A / Rev B のサンプル技術図面ペアを自動生成し、オーバーレイ比較と差分チェックリストを即座に体験できます。
+
+### 12. 日 / 英 UI・Dark / Light テーマ・SHA-256 アプリ内自己更新
 - ツールバーから **日本語 / 英語 UI** および **Dark / Light テーマ** を即座に切り替えられます（設定とウィンドウ位置は `%APPDATA%\KasaneDiff\settings.json` へ自動保存）。
 - ツールバーの更新ボタン（`↻`）および起動時チェックから GitHub Releases の最新版を確認でき、**SHA-256 検証付きのアプリ内自己更新**（起動時の `.old` 自動掃除対応）を行えます。
 
@@ -92,6 +111,10 @@
 | `Ctrl+1` | 100% 等倍表示 |
 | `+` / `-` | ズームイン / ズームアウト |
 | `S` | A と B を入替 |
+| `Ctrl+K` | コマンドパレットを開く（日英キーワード検索・SendTo 登録/解除） |
+| `Ctrl+Shift+F` | フォルダ丸ごと一括比較を開く |
+| `[` / `]` | フォルダ比較の前 / 次のペアへ移動（フィルタ連動） |
+| `Ctrl+Shift+E` | 自己完結 HTML 差分レポートを書き出し（印刷 PDF 対応） |
 | `Ctrl+V` | クリップボード画像・ファイルを貼り付け比較（A→B→自動シフト） |
 | `Ctrl+Shift+A` / `Ctrl+Shift+B` | クリップボードから A / B スロットへ個別貼り付け |
 | `Ctrl+S` | 現在の差分ビューを PNG 保存 |
@@ -112,8 +135,8 @@ cargo clippy --all-targets -- -D warnings
 # リリースビルド（アイコン・バージョン情報・PDFium ランタイム埋め込み済み）
 cargo build --release
 
-# 実行（CLI 引数で比較元 A / 比較先 B を直接指定可能）
-.\target\release\kasanediff.exe [file_a] [file_b]
+# 実行（CLI 引数で比較元 A / 比較先 B のファイルまたはフォルダを直接指定可能）
+.\target\release\kasanediff.exe [file_or_dir_a] [file_or_dir_b]
 ```
 
 ---
@@ -122,19 +145,23 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Windows x64 リリース自動ビルドワークフロー
-├── docs/images/          # README 用スクリーンショット (Overlay Dark / Swipe Light)
+├── docs/images/          # README 用スクリーンショット (Overlay / Batch / Palette / Swipe)
 ├── native/               # 埋め込み用 PDFium ランタイム (pdfium.dll)
 ├── resources/            # Win32 アプリケーションアイコン・バージョン情報 (.rc / .ico / .png)
 └── src/
-    ├── main.rs           # アプリ起動・CLI 引数・ウィンドウ状態復元/保存
+    ├── main.rs           # アプリ起動・CLI 引数（ファイル/フォルダ）・ウィンドウ状態復元/保存
     ├── settings.rs       # JSON 設定の読み書き・サニタイズ・画面境界検証
     ├── i18n.rs           # 日本語 / 英語ローカライズ定義
     ├── loader.rs         # 画像・PDF 統一ローダ
     ├── pdf_runtime.rs    # 内蔵 PDFium 展開・高精細ラスタライズ・ページ同期
     ├── diff_engine.rs    # 赤青合成・ヒートマップ・差分率・連結成分クラスタリング
+    ├── folder_diff.rs    # フォルダ一括ペアリング・差分評価・フィルタ連続レビュー
+    ├── html_report.rs    # Base64 埋め込み自己完結 HTML 差分レポート生成
+    ├── sample_pair.rs    # オンボーディング用サンプル技術図面ペア生成
+    ├── sendto.rs         # Windows エクスプローラー「送る (SendTo)」登録 / 解除
     ├── updater.rs        # WinHTTP / BCrypt による SHA-256 検証付き自己更新
     ├── win32.rs          # Win32 アイコン設定・CF_DIB クリップボードコピー
-    └── ui/               # GPUI ツールバー・比較キャンバス・テーマ・更新モーダル
+    └── ui/               # GPUI ツールバー・比較キャンバス・コマンドパレット・テーマ・更新モーダル
 ```
 
 ---

@@ -9,7 +9,11 @@ Designed as a single portable executable for instantly spotting revisions across
 ![KasaneDiff Dark Theme — Red/Blue Overlay, Checklist & Minimap](docs/images/kasanediff-overlay-dark.png)
 
 <details>
-<summary>Screenshot of Light Theme & Swipe comparison mode</summary>
+<summary>Screenshots: Folder Batch Compare, Command Palette & Light Theme (Swipe)</summary>
+
+![KasaneDiff Dark Theme — Folder Batch Compare](docs/images/kasanediff-batch-dark.png)
+
+![KasaneDiff Dark Theme — Command Palette (Ctrl+K)](docs/images/kasanediff-palette-dark.png)
 
 ![KasaneDiff Light Theme — Swipe Comparison](docs/images/kasanediff-split-light.png)
 
@@ -53,7 +57,22 @@ Every mode shares synchronized wheel zoom, drag pan, Fit (`F` / `Ctrl+0`), and 1
 - **`Ctrl+V` two-tap paste (`CF_DIB` / `CF_HDROP`)**: If A is empty it fills A; if A is loaded and B is empty it fills B; if both are filled it **shifts A←old B and B←new** for instant back-to-back comparison (also supports `Ctrl+Shift+A` / `Ctrl+Shift+B` and per-slot Paste buttons).
 - **Export**: Save the current diff view as a PNG with **`Ctrl+S`**, or copy it directly to the Windows clipboard (`CF_DIB`) with **`Ctrl+C`** for instant pasting into chat apps or reports.
 
-### 8. Bilingual UI, Dark / Light Themes & SHA-256 Verified Self-Updater
+### 8. Folder Batch Compare & Diff-Only Review (`Ctrl+Shift+F`)
+- Pick a baseline folder A and revised folder B to automatically pair matching images/PDFs and evaluate them in the background (also accepts two folders directly via CLI arguments).
+- The left batch panel shows **`Changed / Identical / Only A / Only B`** counts and status badges. Use the **Diff-only** filter and **`[` / `]`** keys to step exclusively through modified files while tracking per-file `✓` review progress.
+
+### 9. Self-Contained, Print-to-PDF HTML Diff Reports (`Ctrl+Shift+E`)
+- Export single-pair or full folder-batch comparisons as a **single self-contained HTML file** with embedded Base64 PNG previews—no external assets required, and print-ready for saving to PDF directly from any browser.
+- Includes diff ratios (`Δ %`), detected region counts, review statuses, and overlay previews for easy sharing and archival.
+
+### 10. `Ctrl+K` Command Palette & Explorer SendTo Integration
+- Press **`Ctrl+K`** (or click the **`>_`** toolbar button) to open the fuzzy Command Palette and trigger modes, folder compare, HTML export, theme toggles, and more using Japanese or English keywords.
+- Register or unregister KasaneDiff in the Windows Explorer **"Send to" (SendTo)** right-click menu directly from the Command Palette (works with both 2 selected files and 2 selected folders).
+
+### 11. Sample Drawing Onboarding
+- On the empty start screen, click **"Try with sample drawings"** to generate a synthetic Rev A / Rev B technical drawing pair with 3 intentional revisions and immediately experience overlay diffing and the checklist.
+
+### 12. Bilingual UI, Dark / Light Themes & SHA-256 Verified Self-Updater
 - Switch between **Japanese / English UI** and **Dark / Light themes** directly from the toolbar (preferences and window bounds are persisted in `%APPDATA%\KasaneDiff\settings.json`).
 - Check GitHub Releases via the toolbar update button (`↻`) or startup check, with **SHA-256 verified in-app self-update** and automatic `.old` cleanup on next launch.
 
@@ -92,6 +111,10 @@ Download `kasanediff.exe` from [Releases](https://github.com/dekunocode/KasaneDi
 | `Ctrl+1` | Zoom to 100% |
 | `+` / `-` | Zoom in / zoom out |
 | `S` | Swap A and B |
+| `Ctrl+K` | Open Command Palette (search actions & toggle SendTo registration) |
+| `Ctrl+Shift+F` | Open Folder Batch Compare |
+| `[` / `]` | Step to previous / next folder pair (respects diff-only filter) |
+| `Ctrl+Shift+E` | Export self-contained HTML diff report (print-to-PDF ready) |
 | `Ctrl+V` | Paste clipboard image/file to compare (A → B → auto-shift) |
 | `Ctrl+Shift+A` / `Ctrl+Shift+B` | Paste clipboard directly into slot A / B |
 | `Ctrl+S` | Save current diff view as PNG |
@@ -112,8 +135,8 @@ cargo clippy --all-targets -- -D warnings
 # Release build (with embedded icon, version info, and PDFium runtime)
 cargo build --release
 
-# Run (optionally pass base A and revised B files via CLI)
-.\target\release\kasanediff.exe [file_a] [file_b]
+# Run (optionally pass base A and revised B files or folders via CLI)
+.\target\release\kasanediff.exe [file_or_dir_a] [file_or_dir_b]
 ```
 
 ---
@@ -122,19 +145,23 @@ cargo build --release
 
 ```text
 ├── .github/workflows/    # Automated Windows x64 release build workflow
-├── docs/images/          # Screenshots for README (Overlay Dark / Swipe Light)
+├── docs/images/          # Screenshots for README (Overlay / Batch / Palette / Swipe)
 ├── native/               # Embedded PDFium runtime (pdfium.dll)
 ├── resources/            # Win32 application icon & version info (.rc / .ico / .png)
 └── src/
-    ├── main.rs           # App startup, CLI args & window bounds persistence
+    ├── main.rs           # App startup, CLI args (files/folders) & window bounds persistence
     ├── settings.rs       # JSON settings persistence, sanitization & monitor validation
     ├── i18n.rs           # Japanese / English localization strings
     ├── loader.rs         # Unified image & PDF document loader
     ├── pdf_runtime.rs    # Embedded PDFium extraction, high-DPI rasterization & page sync
     ├── diff_engine.rs    # Red/Blue overlay, heatmap, diff ratio & connected-component clustering
+    ├── folder_diff.rs    # Folder batch pairing, evaluation & diff-only sequential review
+    ├── html_report.rs    # Self-contained Base64 HTML diff report generator
+    ├── sample_pair.rs    # Built-in sample drawing pair generator for onboarding
+    ├── sendto.rs         # Windows Explorer "Send to" shortcut register / unregister
     ├── updater.rs        # WinHTTP / BCrypt SHA-256 verified in-app self-updater
     ├── win32.rs          # Win32 window icon & CF_DIB clipboard export
-    └── ui/               # GPUI toolbar, comparison canvas, themes & update modal
+    └── ui/               # GPUI toolbar, comparison canvas, command palette, themes & update modal
 ```
 
 ---
