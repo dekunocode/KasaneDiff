@@ -121,10 +121,12 @@ impl Texts {
         self.pick("ダークテーマへ切替", "Switch to Dark theme")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_tip(self) -> &'static str {
         self.pick("アップデート確認", "Check for updates")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_tip_available(self) -> &'static str {
         self.pick("新しいバージョンが利用可能です", "New version available")
     }
@@ -229,38 +231,47 @@ impl Texts {
         self.pick("差分画像を PNG として保存", "Save Diff Image as PNG")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_modal_title(self) -> &'static str {
         self.pick("ソフトウェアの更新", "Software Update")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_checking(self) -> &'static str {
         self.pick("最新バージョンを確認しています...", "Checking for updates...")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_up_to_date(self) -> &'static str {
         self.pick("最新バージョンを使用中です。", "You are using the latest version.")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_available_label(self) -> &'static str {
         self.pick("新しいバージョンが利用可能です", "A new version is available")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_download_and_apply(self) -> &'static str {
         self.pick("ダウンロードして更新", "Download & Update")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_recheck(self) -> &'static str {
         self.pick("再確認", "Check Again")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_open_page(self) -> &'static str {
         self.pick("ダウンロードページを開く", "Open Download Page")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_verifying(self) -> &'static str {
         self.pick("SHA-256 署名ハッシュを検証中...", "Verifying SHA-256 checksum...")
     }
 
+    #[cfg(not(feature = "offline"))]
     pub fn update_restart_now(self) -> &'static str {
         self.pick("再起動して適用", "Restart to Apply")
     }

@@ -15,6 +15,9 @@ categories = ["gui", "multimedia::images"]
 name = "kasanediff"
 path = "src/main.rs"
 
+[features]
+offline = []
+
 [dependencies]
 async-channel = "2.5"
 flate2 = "1"

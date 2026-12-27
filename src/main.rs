@@ -10,6 +10,7 @@ mod sample_pair;
 mod sendto;
 mod settings;
 mod ui;
+#[cfg(not(feature = "offline"))]
 mod updater;
 mod win32;
 
@@ -42,6 +43,7 @@ fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 }
 
 fn main() {
+    #[cfg(not(feature = "offline"))]
     updater::cleanup_old_binary();
 
     // Accept both files and folders from CLI / Explorer "Send to"

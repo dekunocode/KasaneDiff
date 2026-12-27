@@ -44,6 +44,9 @@ use crate::ui::compare_canvas::{
 };
 use crate::ui::text_input::TextInputEvent;
 use crate::ui::theme::{SimpleTooltip, Theme};
+#[cfg(feature = "offline")]
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(not(feature = "offline"))]
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress, VerifiedUpdate,
 };
@@ -82,6 +85,7 @@ enum PaletteAction {
     ToggleTheme,
     ToggleLanguage,
     ToggleSendTo,
+    #[cfg(not(feature = "offline"))]
     CheckUpdates,
     ClearWorkspace,
 }
@@ -93,6 +97,7 @@ enum FolderScanMsg {
     Failed(String),
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 enum UpdateUiState {
     Idle,
@@ -171,8 +176,11 @@ pub struct KasaneDiffView {
     toast_gen: u64,
 
     // Self-updater
+    #[cfg(not(feature = "offline"))]
     update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
     update_modal_open: bool,
+    #[cfg(not(feature = "offline"))]
     update_state: UpdateUiState,
 
     // v0.3.0: Command Palette, SendTo, Folder Batch Compare, HTML Export
@@ -261,8 +269,11 @@ impl KasaneDiffView {
             is_dialog_open: false,
             toast: None,
             toast_gen: 0,
+            #[cfg(not(feature = "offline"))]
             update_available: None,
+            #[cfg(not(feature = "offline"))]
             update_modal_open: false,
+            #[cfg(not(feature = "offline"))]
             update_state: UpdateUiState::Idle,
             palette,
             _palette_sub: palette_sub,
@@ -283,13 +294,16 @@ impl KasaneDiffView {
         }
 
         // Background 24h auto update check
-        let now = updater::current_epoch_secs();
-        if updater::should_auto_check(
-            view.settings.auto_check_updates,
-            view.settings.last_update_check_epoch,
-            now,
-        ) {
-            view.start_update_check(false, cx);
+        #[cfg(not(feature = "offline"))]
+        {
+            let now = updater::current_epoch_secs();
+            if updater::should_auto_check(
+                view.settings.auto_check_updates,
+                view.settings.last_update_check_epoch,
+                now,
+            ) {
+                view.start_update_check(false, cx);
+            }
         }
 
         view
@@ -316,9 +330,36 @@ impl KasaneDiffView {
             || self.doc_b.as_ref().is_some_and(|d| d.is_pdf())
     }
 
+    fn is_update_modal_open(&self) -> bool {
+        #[cfg(not(feature = "offline"))]
+        {
+            self.update_modal_open
+        }
+        #[cfg(feature = "offline")]
+        {
+            false
+        }
+    }
+
+    fn close_update_modal_if_allowed(&mut self) -> bool {
+        #[cfg(not(feature = "offline"))]
+        {
+            if self.update_modal_open
+                && !matches!(
+                    self.update_state,
+                    UpdateUiState::Downloading { .. } | UpdateUiState::Verifying
+                )
+            {
+                self.update_modal_open = false;
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_modal_blocking(&self) -> bool {
         self.is_dialog_open
-            || self.update_modal_open
+            || self.is_update_modal_open()
             || self.folder_modal_open
             || self.palette.open
     }
@@ -1631,7 +1672,7 @@ impl KasaneDiffView {
     // v0.3.0: Folder Batch Compare Mode
     // =========================================================================
     fn open_folder_modal(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.update_modal_open {
+        if self.is_dialog_open || self.is_update_modal_open() {
             return;
         }
         if let Some(ref s) = self.folder_session {
@@ -1912,7 +1953,7 @@ impl KasaneDiffView {
     // v0.3.0: Command Palette (Ctrl+K)
     // =========================================================================
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.update_modal_open || self.folder_modal_open {
+        if self.is_dialog_open || self.is_update_modal_open() || self.folder_modal_open {
             return;
         }
         if self.palette.open {
@@ -2171,6 +2212,7 @@ impl KasaneDiffView {
                     .into(),
                 enabled: true,
             },
+            #[cfg(not(feature = "offline"))]
             PaletteItem {
                 action: PaletteAction::CheckUpdates,
                 title: loc.update_tip().to_string(),
@@ -2241,6 +2283,7 @@ impl KasaneDiffView {
             PaletteAction::ToggleTheme => self.toggle_theme(cx),
             PaletteAction::ToggleLanguage => self.toggle_language(window, cx),
             PaletteAction::ToggleSendTo => self.toggle_sendto(cx),
+            #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdates => self.open_update_modal(cx),
             PaletteAction::ClearWorkspace => self.clear_workspace(cx),
         }
@@ -2299,6 +2342,7 @@ impl KasaneDiffView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn open_update_modal(&mut self, cx: &mut Context<Self>) {
         if self.is_dialog_open {
             return;
@@ -2322,6 +2366,7 @@ impl KasaneDiffView {
         }
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_update_check(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
         if user_initiated {
             self.update_state = UpdateUiState::Checking;
@@ -2365,6 +2410,7 @@ impl KasaneDiffView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_update_download(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
         self.update_state = UpdateUiState::Downloading {
             info: info.clone(),
@@ -2432,6 +2478,7 @@ impl KasaneDiffView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn apply_verified_update(&mut self, verified: VerifiedUpdate, cx: &mut Context<Self>) {
         match updater::swap_executable(&verified.exe_path, &verified.part_path, &verified.old_path)
         {
@@ -2628,13 +2675,7 @@ impl KasaneDiffView {
             } else if self.folder_modal_open && !self.is_dialog_open {
                 self.folder_modal_open = false;
                 cx.notify();
-            } else if self.update_modal_open
-                && !matches!(
-                    self.update_state,
-                    UpdateUiState::Downloading { .. } | UpdateUiState::Verifying
-                )
-            {
-                self.update_modal_open = false;
+            } else if self.close_update_modal_if_allowed() {
                 cx.notify();
             } else if self.loupe_enabled {
                 self.loupe_enabled = false;
@@ -2769,7 +2810,9 @@ impl KasaneDiffView {
         } else {
             loc.theme_tip_to_dark().into()
         };
+        #[cfg(not(feature = "offline"))]
         let has_update = self.update_available.is_some();
+        #[cfg(not(feature = "offline"))]
         let update_tip: SharedString = if has_update {
             loc.update_tip_available().into()
         } else {
@@ -3132,37 +3175,55 @@ impl KasaneDiffView {
                                     .child(if t.is_dark { "☀" } else { "☾" }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("btn-update")
-                            .relative()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
-                            .bg(t.bg_control)
-                            .border_1()
-                            .border_color(if has_update { t.accent } else { t.border })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor(CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
-                            .tooltip(move |_, cx| SimpleTooltip::build(update_tip.clone(), t, cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_update_modal(cx)))
-                            .child(div().text_size(px(13.0)).text_color(t.text_primary).child("↻"))
-                            .when(has_update, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(3.0))
-                                        .right(px(3.0))
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded(px(3.0))
-                                        .bg(t.accent),
-                                )
-                            }),
-                    )
+                    .children({
+                        #[cfg(not(feature = "offline"))]
+                        {
+                            Some(
+                                div()
+                                    .id("btn-update")
+                                    .relative()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_control)
+                                    .border_1()
+                                    .border_color(if has_update { t.accent } else { t.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(t.bg_control_hover).border_color(t.accent))
+                                    .tooltip(move |_, cx| {
+                                        SimpleTooltip::build(update_tip.clone(), t, cx)
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_update_modal(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(t.text_primary)
+                                            .child("↻"),
+                                    )
+                                    .when(has_update, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .right(px(3.0))
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(3.0))
+                                                .bg(t.accent),
+                                        )
+                                    }),
+                            )
+                        }
+                        #[cfg(feature = "offline")]
+                        {
+                            Option::<gpui::Div>::None
+                        }
+                    })
                     .child(
                         div()
                             .id("btn-palette")
@@ -5323,6 +5384,7 @@ impl KasaneDiffView {
             )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn render_update_modal(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !self.update_modal_open {
             return None;
@@ -5857,7 +5919,16 @@ impl Render for KasaneDiffView {
             // Folder batch compare modal (.occlude())
             .children(self.render_folder_modal(cx))
             // Update modal (.occlude())
-            .children(self.render_update_modal(cx))
+            .children({
+                #[cfg(not(feature = "offline"))]
+                {
+                    self.render_update_modal(cx)
+                }
+                #[cfg(feature = "offline")]
+                {
+                    Option::<gpui::Div>::None
+                }
+            })
             // Command Palette (.occlude())
             .children(palette_overlay)
             // Native file dialog open shield (.occlude())

@@ -6,7 +6,7 @@ use image::{ColorType, ImageEncoder, RgbaImage};
 use crate::diff_engine::{DiffMode, DiffRect};
 use crate::folder_diff::FolderPairStatus;
 use crate::i18n::ResolvedLang;
-use crate::updater::CURRENT_VERSION;
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SINGLE_REPORT_MAX_IMG_WIDTH: u32 = 1600;
 pub const FOLDER_REPORT_MAX_IMG_WIDTH: u32 = 1100;
